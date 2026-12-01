@@ -2,13 +2,15 @@ from fastapi import Depends
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, declarative_base
 from sqlalchemy.orm import Session
-from dotenv import load_dotenv
+# from dotenv import load_dotenv
+from src.backend import config
+
 from typing import Annotated
 import os
 
 
 # Charge le .env
-load_dotenv()
+# load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 

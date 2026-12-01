@@ -6,7 +6,8 @@ authors = [
     {name = "Tekiloua",email = "rasoanaivopietro@gmail.com"}
 ]
 readme = "README.md"
-requires-python = ">=3.12,<4.0"
+# requires-python = ">=3.12,<4.0"
+requires-python = ">=3.12,<3.16"
 dependencies = [
     "fastapi (>=0.136.1,<0.137.0)",
     "uvicorn (>=0.47.0,<0.48.0)",
@@ -37,3 +38,9 @@ packages = [{include = "backend", from = "src"}]
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
+
+[dependency-groups]
+dev = [
+    "nuitka (>=4.4,<5.0)",
+    "pyinstaller (>=6.22.3,<7.0.0)"
+]

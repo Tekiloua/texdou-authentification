@@ -7,10 +7,12 @@ from starlette import status
 from passlib.context import CryptContext
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
-from dotenv import load_dotenv
+# from dotenv import load_dotenv
+from src.backend import config
 import os
 
-load_dotenv()
+
+# load_dotenv()
 SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = os.getenv("ALGORITHM")
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 12  # 12h par défaut

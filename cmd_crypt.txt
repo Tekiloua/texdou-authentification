@@ -1,0 +1,2 @@
+python .\encrypt_env.py
+python .\decrypt_env.py

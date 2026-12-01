@@ -11,9 +11,10 @@ sont définies, elles sont automatiquement utilisées par httpx.
 
 import os
 import httpx
-from dotenv import load_dotenv
+# from dotenv import load_dotenv
+from src.backend import config  # noqa: F401
 
-load_dotenv()
+# load_dotenv()
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"

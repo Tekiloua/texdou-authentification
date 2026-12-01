@@ -7,14 +7,15 @@ from src.backend.models import (
 from src.backend.db.database import db_dependency, get_db, Session
 from pathlib import Path
 from sqlalchemy import func
+from src.backend.config import UPLOAD_DIR
 
 
 router = APIRouter()
 security = HTTPBearer()
 
-BASE_DIR   = Path(__file__).resolve().parent.parent
-UPLOAD_DIR = BASE_DIR / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+# BASE_DIR   = Path(__file__).resolve().parent.parent
+# UPLOAD_DIR = BASE_DIR / "uploads"
+# UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ─── UPLOAD ────────────────────────────────────────────────────────────────────

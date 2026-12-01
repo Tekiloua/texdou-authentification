@@ -41,7 +41,8 @@ from pathlib import Path
 import chromadb
 import fitz  # PyMuPDF
 import httpx
-from dotenv import load_dotenv
+# from dotenv import load_dotenv
+from src.backend import config  # noqa: F401
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -49,7 +50,11 @@ from pydantic import BaseModel
 from src.backend.routes.user_route import get_current_user
 from src.backend.models.user import User
 
-load_dotenv()
+
+from src.backend import config  # noqa: F401
+from src.backend.config import CHROMA_DIR
+
+# load_dotenv()
 
 router = APIRouter(prefix="/rag", tags=["rag"])
 
@@ -127,7 +132,6 @@ RAG_DIR = Path(os.getenv("RAG_DIR", Path(__file__).resolve().parent.parent / "ra
 UPLOADS_DIR = Path(os.getenv("UPLOADS_DIR", RAG_DIR / "uploads"))
 MARKDOWN_CACHE_DIR = Path(os.getenv("MARKDOWN_CACHE_DIR", RAG_DIR / "markdowns"))
 CHUNKS_DIR = Path(os.getenv("CHUNKS_DIR", RAG_DIR / "chunks"))
-CHROMA_DIR = Path(os.getenv("CHROMA_DIR", RAG_DIR / "chromadb"))
 
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 MARKDOWN_CACHE_DIR.mkdir(parents=True, exist_ok=True)

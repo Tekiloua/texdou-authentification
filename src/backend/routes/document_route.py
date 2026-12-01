@@ -15,13 +15,15 @@ from src.backend.routes.rag_route import cleanup_rag_data
 
 router = APIRouter(tags=["Documents"])
 
+from src.backend.config import UPLOAD_DIR
+
 # ─── Dossier de stockage des fichiers uploadés ──────────────────────────────
 # Même emplacement que celui utilisé historiquement par /upload-file dans
 # routes.py, pour que les documents créés ici et les fichiers déjà présents
 # restent dans le même dossier.
-BASE_DIR = Path(__file__).resolve().parent.parent
-UPLOAD_DIR = BASE_DIR / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+# BASE_DIR = Path(__file__).resolve().parent.parent
+# UPLOAD_DIR = BASE_DIR / "uploads"
+# UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ─── Dédoublonnage de nom de fichier ─────────────────────────────────────────
@@ -208,7 +210,9 @@ def delete_file_from_disk(relative_path: str | None) -> None:
     que de faire échouer la suppression de la ligne en base."""
     if not relative_path:
         return
-    file_path = BASE_DIR / relative_path
+    # file_path = BASE_DIR / relative_path
+    file_path = UPLOAD_DIR
+
     try:
         file_path.unlink(missing_ok=True)
     except OSError:

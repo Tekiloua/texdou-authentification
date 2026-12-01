@@ -17,7 +17,7 @@ from fastapi import (
     UploadFile,
 )
 from pydantic import BaseModel, ValidationError
-from src.backend.models import Statut
+from src.backend.models import Statut, Signataire
 from src.backend.db.database import db_dependency
 from src.backend.models import (
     Categorie,
@@ -27,11 +27,11 @@ from src.backend.models import (
     Statut, Texte, Texte_Document, Texte_Reference, Texte_Theme, Theme,
 )
 from src.backend.routes.document_route import (
-    UPLOAD_DIR,
     delete_file_from_disk,
     get_unique_path,
     persist_uploaded_file,
 )
+from src.backend.config import UPLOAD_DIR
 from src.backend.schemas.texte_reference_schemas import TexteReferenceInput
 from src.backend.schemas.lien_utile_schemas import LienUtileInput, LienUtileResponse
 from src.backend.schemas.texte_schemas import TexteCreate, TexteUpdate, DeleteTextesPayload
@@ -143,6 +143,7 @@ def get_all_textes(db: db_dependency):
         if texte.id not in textes_dict:
             textes_dict[texte.id] = {
                 **texte.__dict__,
+        "signataires": texte.signataires,
                 "categorie": categorie_nom,
                 "statut": statut_nom,
                 "themes": [],
@@ -208,6 +209,7 @@ def get_textes_paginated(db: db_dependency, limit: int = 10, offset: int = 0):
         if texte.id not in textes_dict:
             textes_dict[texte.id] = {
                 **texte.__dict__,
+        "signataires": texte.signataires,
                 "categorie": categorie_nom,
                 "statut": statut_nom,
                 "themes": [],
@@ -248,6 +250,7 @@ def get_texte_by_id(id: int, db: db_dependency):
 
     data = {
         **texte.__dict__,
+        "signataires": texte.signataires,
         "categorie": categorie_nom,
         "statut": statut_nom,
         "themes": [],
@@ -339,8 +342,9 @@ def add_texte(
     # sinon un échec plus loin (ex: insertion d'un lien utile) ne peut plus
     # annuler le texte déjà committé — c'était le bug précédent : le texte
     # était enregistré même quand les liens utiles échouaient silencieusement.
-    data = payload.dict(exclude={"theme_ids"})
+    data = payload.dict(exclude={"theme_ids", "signataires"})
     nouveau_texte = Texte(**data)
+    nouveau_texte.signataires = [Signataire(**item.model_dump(), ordre=i) for i, item in enumerate(payload.signataires)]
 
     try:
         db.add(nouveau_texte)
@@ -410,9 +414,10 @@ def add_texte(
 
     result_data = {
         **nouveau_texte.__dict__,
+        "signataires": nouveau_texte.signataires,
         "categorie": categorie.nom,
         "statut": statut.nom,
-        "themes": themes_noms,
+        "themes": themes_noms
     }
     result_data.pop("_sa_instance_state", None)
 
@@ -518,7 +523,7 @@ def update_texte(
 
     # Ne met à jour que les champs réellement envoyés par le client
     # (permet un PUT partiel, ex. juste le titre).
-    data = payload.dict(exclude_unset=True, exclude={"theme_ids"})
+    data = payload.dict(exclude_unset=True, exclude={"theme_ids", "signataires"})
 
     # Protection contre l'écrasement accidentel de rag/publish par le
     # formulaire d'édition générique (voir doc du paramètre plus haut) :
@@ -536,6 +541,9 @@ def update_texte(
         statut = db.query(Statut).filter(Statut.id == data["statut_id"]).first()
         if not statut:
             raise HTTPException(status_code=404, detail="Statut introuvable")
+
+    if payload.signataires is not None:
+        texte_obj.signataires = [Signataire(**item.model_dump(), ordre=i) for i, item in enumerate(payload.signataires)]
 
     for field, value in data.items():
         setattr(texte_obj, field, value)
@@ -766,6 +774,7 @@ def update_texte(
 
     result_data = {
         **texte_obj.__dict__,
+        "signataires": texte_obj.signataires,
         "categorie": categorie.nom if categorie else None,
         "statut": statut.nom if statut else None,
         "themes": [t[0] for t in themes_noms],
@@ -879,6 +888,7 @@ def get_textes_publics(db: db_dependency):
         if texte.id not in textes_dict:
             textes_dict[texte.id] = {
                 **texte.__dict__,
+        "signataires": texte.signataires,
                 "categorie": categorie_nom,
                 "statut": statut_nom,
                 "themes": [],
@@ -918,6 +928,7 @@ def get_texte_public_by_id(id: int, db: db_dependency):
 
     data = {
         **texte.__dict__,
+        "signataires": texte.signataires,
         "categorie": categorie_nom,
         "statut": statut_nom,
         "themes": [t[0] for t in themes_noms],

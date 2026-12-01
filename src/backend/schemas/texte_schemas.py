@@ -1,15 +1,32 @@
 from datetime import date
 from typing import Optional, List
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+class SignataireInput(BaseModel):
+    nom: Optional[str] = None
+    titre: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_identity(self):
+        self.nom = (self.nom or "").strip() or None
+        self.titre = (self.titre or "").strip() or None
+        if not self.nom or self.nom.lower() == "vide":
+            raise ValueError("Le nom du signataire est obligatoire")
+        return self
+
+class SignataireResponse(BaseModel):
+    nom: Optional[str] = None
+    titre: Optional[str] = None
+    ordre: int
+    model_config = ConfigDict(from_attributes=True)
 
 class TexteCreate(BaseModel):
     # wp_id: Optional[int] = 0
     titre: str
     numero: Optional[str] = None
     date_mise_en_vigueur: Optional[date] = None
-    signataire_nom: Optional[str] = None
-    signataire_titre: Optional[str] = None
+    signataires: List[SignataireInput] = Field(min_length=1)
     resume: Optional[str] = None
     mots_cles: Optional[str] = None
     contenu_html: Optional[str] = None
@@ -25,8 +42,14 @@ class TexteUpdate(BaseModel):
     titre: Optional[str] = None
     numero: Optional[str] = None
     date_mise_en_vigueur: Optional[date] = None
-    signataire_nom: Optional[str] = None
-    signataire_titre: Optional[str] = None
+    signataires: Optional[List[SignataireInput]] = Field(default=None, min_length=1)
+
+    @field_validator("signataires")
+    @classmethod
+    def reject_null(cls, value):
+        if value is None:
+            raise ValueError("Au moins un signataire est requis")
+        return value
     resume: Optional[str] = None
     mots_cles: Optional[str] = None
     contenu_html: Optional[str] = None
@@ -46,8 +69,7 @@ class TexteResponse(BaseModel):
     titre: str
     numero: Optional[str] = None
     date_mise_en_vigueur: Optional[date] = None
-    signataire_nom: Optional[str] = None
-    signataire_titre: Optional[str] = None
+    signataires: List[SignataireResponse] = Field(default_factory=list)
     resume: Optional[str] = None
     mots_cles: Optional[str] = None
     contenu_html: Optional[str] = None

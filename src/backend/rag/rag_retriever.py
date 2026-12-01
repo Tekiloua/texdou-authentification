@@ -14,17 +14,19 @@ from pathlib import Path
 
 import chromadb
 import httpx
-from dotenv import load_dotenv
+# from dotenv import load_dotenv
+from src.backend import config  # noqa: F401
+from src.backend.config import CHROMA_DIR
 
-load_dotenv()
+
+# load_dotenv()
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
+OPENROUTER_EMBEDDINGS_URL = os.getenv("OPENROUTER_EMBEDDINGS_URL","https://openrouter.ai/api/v1/embeddings")
 EMBEDDING_MODEL = os.getenv("OPENROUTER_EMBEDDING_MODEL", "perplexity/pplx-embed-v1-4b")
 
 # Même dossier que rag_route.py : src/backend/rag/
 RAG_DIR = Path(os.getenv("RAG_DIR", Path(__file__).resolve().parent.parent / "rag"))
-CHROMA_DIR = Path(os.getenv("CHROMA_DIR", RAG_DIR / "chromadb"))
 
 _chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
 _collection = _chroma_client.get_or_create_collection(name="documents")

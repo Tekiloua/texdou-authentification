@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func
 from src.backend.db.database import db_dependency
 from src.backend.models.consommation import Consommation
@@ -12,36 +12,51 @@ from src.backend.models.user import User
 router = APIRouter(prefix="/consommations", tags=["consommations"])
 
 
-# ─── LISTER SES PROPRES CONSOMMATIONS (historique détaillé) ────────────────
+# ─── LISTER LES CONSOMMATIONS (historique détaillé) ────────────────────────
+#
+# Par défaut (mine=false) : consommations de TOUS les utilisateurs
+# (consommation totale de l'application).
+# Avec mine=true : uniquement celles de l'utilisateur connecté.
 
 @router.get("", response_model=list[ConsommationResponse])
-def get_my_consommations(
+def get_consommations(
     db: db_dependency,
     current_user: User = Depends(get_current_user),
+    mine: bool = Query(
+        False,
+        description="Si true, ne renvoie que les consommations de l'utilisateur connecté",
+    ),
 ):
-    return (
-        db.query(Consommation)
-        .filter(Consommation.numero == current_user.numero)
-        .order_by(Consommation.created_at.desc())
-        .all()
-    )
+    query = db.query(Consommation)
+
+    if mine:
+        query = query.filter(Consommation.numero == current_user.numero)
+
+    return query.order_by(Consommation.created_at.desc()).all()
 
 
-# ─── TOTAL AGRÉGÉ DE SA CONSOMMATION ─────────────────────────────────────────
+# ─── TOTAL AGRÉGÉ ────────────────────────────────────────────────────────────
+#
+# mine=false (défaut) : total global ; mine=true : total de l'utilisateur.
 
 @router.get("/total", response_model=ConsommationTotal)
-def get_my_total_consommation(
+def get_total_consommation(
     db: db_dependency,
     current_user: User = Depends(get_current_user),
+    mine: bool = Query(
+        False,
+        description="Si true, ne calcule le total que pour l'utilisateur connecté",
+    ),
 ):
-    result = (
-        db.query(
-            func.coalesce(func.sum(Consommation.input), 0).label("total_input"),
-            func.coalesce(func.sum(Consommation.output), 0).label("total_output"),
-        )
-        .filter(Consommation.numero == current_user.numero)
-        .first()
+    query = db.query(
+        func.coalesce(func.sum(Consommation.input), 0).label("total_input"),
+        func.coalesce(func.sum(Consommation.output), 0).label("total_output"),
     )
+
+    if mine:
+        query = query.filter(Consommation.numero == current_user.numero)
+
+    result = query.first()
 
     total_input = result.total_input or 0
     total_output = result.total_output or 0

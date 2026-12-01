@@ -9,7 +9,7 @@ from src.backend.db.database import get_db
 from src.backend.models.texte_document import Texte_Document
 from src.backend.models.document import Document
 from src.backend.schemas.texte_document_schema import DocumentOut, TexteDocumentOut
-from src.backend.routes.document_route import UPLOAD_DIR
+from src.backend.config import UPLOAD_DIR
 from src.backend.routes.rag_route import ingest_document, is_document_indexed
 
 router = APIRouter(tags=["Textes Documents"])

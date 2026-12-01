@@ -1,0 +1,12 @@
+#Backend commande pour recompiler ou build
+python -m PyInstaller --noconfirm --clean --onedir --name backend `
+  --paths . `
+  --collect-all chromadb `
+  --collect-all pymupdf `
+  --collect-all onnxruntime `
+  --collect-submodules uvicorn `
+  --collect-submodules passlib `
+  --collect-submodules sqlalchemy.dialects `
+  --hidden-import=psycopg2 `
+  --hidden-import=cryptography `
+  run.py

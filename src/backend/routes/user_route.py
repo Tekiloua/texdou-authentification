@@ -19,11 +19,14 @@ from src.backend.schemas.schemas import (
     DeleteUsersPayload,
 )
 from src.backend.db.database import get_db
+import os
 
 router = APIRouter()
 
-ACCESS_TOKEN_EXPIRE = timedelta(hours=12)
-COOKIE_NAME = "access_token"
+ACCESS_TOKEN_EXPIRE = timedelta(
+    hours=int(os.getenv("ACCESS_TOKEN_EXPIRE_HOURS", "2"))
+)
+COOKIE_NAME = os.getenv("COOKIE_NAME", "")
 
 
 def _set_auth_cookie(response: Response, token: str) -> None:

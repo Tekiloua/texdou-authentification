@@ -616,8 +616,7 @@ class MetadataSuggestionResponse(BaseModel):
     titre: str | None = None
     numero: str | None = None
     date_mise_en_vigueur: str | None = None
-    nom_signataire: str | None = None
-    titre_signataire: str | None = None
+    signataires: List[dict[str, str | None]] | None = None
     categorie_nom: str | None = None
     statut_nom: str | None = None
     theme_noms: List[str] | None = None
@@ -641,8 +640,7 @@ finale. Se déduit quasiment toujours du texte (ex : "Arrêté portant nominatio
 fragmentaire pour même deviner le type de document.
 - "numero" : numéro/référence officielle de l'acte si présent (ex : "2024-DC-042")
 - "date_mise_en_vigueur" : date de signature ou d'entrée en vigueur, au format AAAA-MM-JJ si déductible
-- "nom_signataire" : nom de la personne qui signe l'acte
-- "titre_signataire" : fonction/titre officiel du signataire (ex : "Directeur Général des Douanes")
+- "signataires" : liste de tous les signataires effectifs, dans l’ordre du document, avec nom et titre. Ne jamais inventer; utiliser null pour un champ absent et [] si aucune signature identifiable.
 - "categorie_nom" : type de document en un ou deux mots courants (ex : "Loi", "Décret", "Arrêté", \
 "Contrat", "Correspondance", "Circulaire", "Note de service") — déduis-le du format et du \
 vocabulaire du texte même si aucune liste de catégories ne t'est fournie
@@ -653,8 +651,7 @@ vocabulaire du texte même si aucune liste de catégories ne t'est fournie
 texte ; tableau vide uniquement si le texte est vraiment trop générique pour identifier un domaine
 
 Format de réponse (JSON strict) :
-{{"titre": "...", "numero": "...", "date_mise_en_vigueur": "...", "nom_signataire": "...", \
-"titre_signataire": "...", "categorie_nom": "...", "statut_nom": "...", "theme_noms": ["..."]}}
+{{"titre": "...", "numero": "...", "date_mise_en_vigueur": "...", "signataires": [{{"nom": "...", "titre": "..."}}], "categorie_nom": "...", "statut_nom": "...", "theme_noms": ["..."]}}
 
 Texte :
 {texte}
@@ -693,8 +690,7 @@ async def _suggest_metadata(texte: str) -> MetadataSuggestionResponse:
         titre=_clean_str(parsed.get("titre")),
         numero=_clean_str(parsed.get("numero")),
         date_mise_en_vigueur=_clean_str(parsed.get("date_mise_en_vigueur")),
-        nom_signataire=_clean_str(parsed.get("nom_signataire")),
-        titre_signataire=_clean_str(parsed.get("titre_signataire")),
+        signataires=[{"nom": _clean_str(item.get("nom")), "titre": _clean_str(item.get("titre"))} for item in (parsed.get("signataires") if isinstance(parsed.get("signataires"), list) else []) if isinstance(item, dict) and (_clean_str(item.get("nom")) or _clean_str(item.get("titre")))],
         categorie_nom=_clean_str(parsed.get("categorie_nom")),
         statut_nom=_clean_str(parsed.get("statut_nom")),
         theme_noms=theme_noms,

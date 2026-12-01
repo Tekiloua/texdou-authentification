@@ -3,9 +3,10 @@ from pdf2image import convert_from_path
 from pathlib import Path
 import numpy as np
 import cv2
+from src.backend.config import UPLOAD_DIR
 
 BASE_DIR = Path(__file__).resolve()
-UPLOAD_DIR = BASE_DIR / "uploads"
+
 # UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_RESOLUTION = 9497600

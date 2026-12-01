@@ -8,3 +8,4 @@ from src.backend.models.texte_reference import Texte_Reference
 from src.backend.models.texte_theme import Texte_Theme
 from src.backend.models.texte import Texte
 from src.backend.models.theme import Theme
+from src.backend.models.signataire import Signataire
