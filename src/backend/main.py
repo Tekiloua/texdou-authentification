@@ -17,6 +17,7 @@ from src.backend.routes.historique_route import router as historique_router
 from src.backend.routes.rag_route import router as rag_router
 from src.backend.routes.qualites_documents_route import router as qualites_documents_router
 from src.backend.routes.chroma_route import router as chroma_router
+from src.backend.routes.code_douane_route import router as code_douane_router
  
 app = FastAPI()
 
@@ -57,3 +58,4 @@ app.include_router(historique_router)
 app.include_router(qualites_documents_router) 
 app.include_router(chroma_router) 
 app.include_router(rag_router) 
+app.include_router(code_douane_router) 

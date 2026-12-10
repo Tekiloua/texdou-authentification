@@ -1,4 +1,4 @@
-#Backend commande pour recompiler ou build
+#Backend commande pour recompiler ou build : widows
 python -m PyInstaller --noconfirm --clean --onedir --name backend `
   --paths . `
   --collect-all chromadb `
@@ -9,4 +9,20 @@ python -m PyInstaller --noconfirm --clean --onedir --name backend `
   --collect-submodules sqlalchemy.dialects `
   --hidden-import=psycopg2 `
   --hidden-import=cryptography `
+  run.py
+
+# Backend : Linux
+  poetry run pyinstaller --noconfirm --clean --onedir --name backend \
+  --paths src \
+  --collect-all chromadb \
+  --collect-all pymupdf \
+  --collect-all onnxruntime \
+  --collect-data wordfreq \
+  --collect-data langdetect \
+  --collect-submodules uvicorn \
+  --collect-submodules passlib \
+  --collect-submodules sqlalchemy.dialects \
+  --collect-submodules backend \
+  --hidden-import=psycopg2 \
+  --hidden-import=cryptography \
   run.py
