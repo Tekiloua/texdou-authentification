@@ -19,4 +19,6 @@ class StatutResponse(BaseModel):
     slug: str | None = None
     couleur: str | None = None
     sous_statuts: list[StatutResponse] = []
+    parent_id: int | None = None
+    textes_concernes: int = 0
     model_config = {"from_attributes": True}

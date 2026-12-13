@@ -1,6 +1,11 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from src.backend.db.database import engine, Base
+
+# Charger les modèles liés avant l'import des routes RAG :
+# certaines routes initialisent des requêtes SQLAlchemy dès leur import.
+from src.backend.models.user import User  # noqa: F401
+from src.backend.models.conversation import Conversation  # noqa: F401
+from src.backend.models.message import Message  # noqa: F401
 from src.backend.routes.routes import router
 from src.backend.routes.categorie_route import router as categorie_router
 from src.backend.routes.statut_route import router as statut_router
@@ -18,11 +23,14 @@ from src.backend.routes.rag_route import router as rag_router
 from src.backend.routes.qualites_documents_route import router as qualites_documents_router
 from src.backend.routes.chroma_route import router as chroma_router
 from src.backend.routes.code_douane_route import router as code_douane_router
+from src.backend.routes.access_route import router as access_router
+from src.backend.routes.modele_route import router as modele_router
+from src.backend.routes.reindex_route import router as reindex_router
+from src.backend.routes.llm_quota_route import router as llm_quota_router
  
 app = FastAPI()
 
-# Création des tables au démarrage
-Base.metadata.create_all(bind=engine)
+# Les tables sont créées par Alembic (alembic upgrade head).
 
 origins = [
     "http://localhost",
@@ -59,3 +67,26 @@ app.include_router(qualites_documents_router)
 app.include_router(chroma_router) 
 app.include_router(rag_router) 
 app.include_router(code_douane_router) 
+app.include_router(access_router)  # Ajout du routeur pour la gestion des accès
+app.include_router(modele_router)
+app.include_router(reindex_router)
+app.include_router(llm_quota_router)
+from src.backend.routes.prompt_route import router as prompt_router
+app.include_router(prompt_router)
+
+# Conserve l’audit RBAC du correctif précédent : toutes les routes doivent être classées.
+from src.backend.auth.route_audit import validate_route_security
+validate_route_security(app)
+
+@app.on_event("startup")
+def recover_interrupted_reindex_jobs():
+    from src.backend.db.database import SessionLocal
+    from src.backend.models.modele import RagReindexJob
+    from datetime import datetime, timezone
+    with SessionLocal() as db:
+        jobs = db.query(RagReindexJob).filter(RagReindexJob.status == "running").all()
+        for job in jobs:
+            job.status = "failed"
+            job.error = "Processus interrompu ; relancez manuellement la réindexation."
+            job.finished_at = datetime.now(timezone.utc)
+        db.commit()

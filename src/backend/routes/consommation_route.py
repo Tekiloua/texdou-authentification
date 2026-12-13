@@ -1,3 +1,4 @@
+from src.backend.auth.permissions import require_permission
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func
 from src.backend.db.database import db_dependency
@@ -18,7 +19,7 @@ router = APIRouter(prefix="/consommations", tags=["consommations"])
 # (consommation totale de l'application).
 # Avec mine=true : uniquement celles de l'utilisateur connecté.
 
-@router.get("", response_model=list[ConsommationResponse])
+@router.get("", dependencies=[Depends(require_permission("page:consommations"))], response_model=list[ConsommationResponse])
 def get_consommations(
     db: db_dependency,
     current_user: User = Depends(get_current_user),
@@ -39,7 +40,7 @@ def get_consommations(
 #
 # mine=false (défaut) : total global ; mine=true : total de l'utilisateur.
 
-@router.get("/total", response_model=ConsommationTotal)
+@router.get("/total", dependencies=[Depends(require_permission("page:consommations"))], response_model=ConsommationTotal)
 def get_total_consommation(
     db: db_dependency,
     current_user: User = Depends(get_current_user),

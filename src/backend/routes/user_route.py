@@ -1,6 +1,6 @@
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Response, Cookie
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 
 from src.backend.auth.auth import (
@@ -19,6 +19,8 @@ from src.backend.schemas.schemas import (
     DeleteUsersPayload,
 )
 from src.backend.db.database import get_db
+from src.backend.auth.current_user import get_current_user
+from src.backend.auth.permissions import require_permission
 import os
 
 router = APIRouter()
@@ -26,7 +28,7 @@ router = APIRouter()
 ACCESS_TOKEN_EXPIRE = timedelta(
     hours=int(os.getenv("ACCESS_TOKEN_EXPIRE_HOURS", "2"))
 )
-COOKIE_NAME = os.getenv("COOKIE_NAME", "")
+COOKIE_NAME = os.getenv("COOKIE_NAME", "access_token") or "access_token"
 
 
 def _set_auth_cookie(response: Response, token: str) -> None:
@@ -34,7 +36,7 @@ def _set_auth_cookie(response: Response, token: str) -> None:
         key=COOKIE_NAME,
         value=token,
         httponly=True,
-        secure=False,      # True en production (HTTPS)
+        secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",
         samesite="lax",
         max_age=int(ACCESS_TOKEN_EXPIRE.total_seconds()),
     )
@@ -70,12 +72,8 @@ def register(user: UserCreate, db: Session = Depends(get_db)):
     if db.query(User).filter(User.numero == str(user.numero)).first():
         raise HTTPException(status_code=400, detail="Numéro déjà utilisé")
 
-    if user.numero in (100_000, 100_001):
-        role = UserRole.admin
-    elif 100_002 < user.numero < 100_100:
-        role = UserRole.expert
-    else:
-        role = UserRole.normal
+    # Une inscription publique n'accorde jamais de rôle privilégié.
+    role = UserRole.normal
 
     new_user = User(
         username=user.username,
@@ -100,41 +98,7 @@ def logout(response: Response):
 
 # ─── DÉPENDANCE : UTILISATEUR COURANT ────────────────────────────────────────
 
-def get_current_user(
-    access_token: str | None = Cookie(default=None),
-    db: Session = Depends(get_db),
-) -> User:
-    """À utiliser avec Depends() sur toute route protégée."""
-    if not access_token:
-        raise HTTPException(status_code=401, detail="Non authentifié")
-
-    payload = verify_token(access_token)
-    if not payload:
-        raise HTTPException(status_code=401, detail="Token invalide ou expiré")
-
-    db_user = db.query(User).filter(User.numero == payload["sub"]).first()
-    if not db_user:
-        raise HTTPException(status_code=401, detail="Utilisateur introuvable")
-
-    return db_user
-
-
-def require_admin(current_user: User = Depends(get_current_user)) -> User:
-    if current_user.role.value != UserRole.admin.value:
-        raise HTTPException(status_code=403, detail="Accès réservé aux administrateurs")
-    return current_user
-
-
-# Autorise à la fois les admins et les experts. Utilisée pour la gestion des
-# utilisateurs (backoffice), afin que les experts puissent aussi consulter,
-# créer, modifier et supprimer des comptes — pas seulement les admins.
-def require_admin_or_expert(current_user: User = Depends(get_current_user)) -> User:
-    if current_user.role.value not in (UserRole.admin.value, UserRole.expert.value):
-        raise HTTPException(
-            status_code=403, detail="Accès réservé aux administrateurs et experts"
-        )
-    return current_user
-
+# Fonction importée depuis auth.current_user pour les autres routes.
 
 @router.get("/me", response_model=UserResponse)
 def get_me(current_user: User = Depends(get_current_user)):
@@ -142,7 +106,7 @@ def get_me(current_user: User = Depends(get_current_user)):
 
 @router.get("/users", response_model=list[UserResponse])
 def get_all_users(
-    caller: User = Depends(require_admin_or_expert), db: Session = Depends(get_db)
+    caller: User = Depends(require_permission("page:users")), db: Session = Depends(get_db)
 ):
     return db.query(User).order_by(User.id).all()
 
@@ -152,7 +116,7 @@ def get_all_users(
 @router.post("/users", response_model=UserResponse, status_code=201)
 def create_user(
     user: UserAdminCreate,
-    caller: User = Depends(require_admin_or_expert),
+    caller: User = Depends(require_permission("page:users")),
     db: Session = Depends(get_db),
 ):
     if db.query(User).filter(User.numero == str(user.numero)).first():
@@ -175,7 +139,7 @@ def create_user(
 def update_user(
     user_id: int,
     payload: UserUpdate,
-    caller: User = Depends(require_admin_or_expert),
+    caller: User = Depends(require_permission("page:users")),
     db: Session = Depends(get_db),
 ):
     db_user = db.query(User).filter(User.id == user_id).first()
@@ -213,7 +177,7 @@ def update_user(
 @router.delete("/users")
 def delete_users(
     payload: DeleteUsersPayload,
-    caller: User = Depends(require_admin_or_expert),
+    caller: User = Depends(require_permission("page:users")),
     db: Session = Depends(get_db),
 ):
     ids = set(payload.ids)
@@ -241,7 +205,7 @@ def delete_users(
 @router.delete("/users/{user_id}")
 def delete_user(
     user_id: int,
-    caller: User = Depends(require_admin_or_expert),
+    caller: User = Depends(require_permission("page:users")),
     db: Session = Depends(get_db),
 ):
     if user_id == caller.id:

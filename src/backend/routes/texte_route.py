@@ -1,4 +1,7 @@
+from src.backend.auth.permissions import require_permission, require_published_or_permission
 import json
+import asyncio
+import uuid
 import logging
 import traceback
 from datetime import datetime
@@ -8,7 +11,6 @@ from typing import List
 from src.backend.schemas.texte_schemas import TexteResponse
 from fastapi import (
     APIRouter,
-    BackgroundTasks,
     Cookie,
     Depends,
     File,
@@ -38,51 +40,59 @@ from src.backend.schemas.texte_schemas import TexteCreate, TexteUpdate, DeleteTe
 from src.backend.auth.auth import verify_token
 from src.backend.models.user import User
 from src.backend.models.qualites_documents import QualiteDocument
-from src.backend.stats import image_stats, pdf_stats, is_image, is_pdf
 from src.backend.routes.rag_route import (
-    ingest_texte_content,
-    reindex_texte_content,
     cleanup_rag_data,
     cleanup_rag_data_for_texte,
+    sync_texte_vectors,
+    _snapshot_texte_vectors,
+    _restore_texte_vectors,
+    _emit_ingest_progress,
 )
 
 logger = logging.getLogger(__name__)
 
 
-def _persist_qualites(db, document_id: int, file_path):
-    """Calcule les statistiques de qualité du fichier (image ou PDF) et
-    insère une ligne par page dans la table `qualites_documents`.
-    Utilise un savepoint pour que toute erreur ici n'annule pas la
-    transaction principale (texte + documents + thèmes restent committés)."""
-    try:
-        path = Path(file_path)
-        if is_pdf(path):
-            pages = pdf_stats(path)
-        elif is_image(path):
-            pages = [image_stats(path)]
-        else:
-            return  # type de fichier non supporté, on ignore silencieusement
+def _parse_manual_qualites(raw: str, file_count: int) -> list[list[dict]]:
+    """Métriques transmises par le flux d'analyse déclenché manuellement.
 
-        # Savepoint : si l'insertion des qualités échoue, on ne revient
-        # qu'à ce point-ci, sans annuler tout ce qui précède.
-        with db.begin_nested():
-            for page_data in pages:
-                qualite = QualiteDocument(
-                    document_id=document_id,
-                    page=page_data.get("page", 1),
-                    blur=page_data.get("blur"),
-                    skew=page_data.get("skew"),
-                    noise_score=page_data.get("noise_score"),
-                    black_pixel_ratio=page_data.get("black_pixel_ratio"),
-                    entropy=page_data.get("entropy"),
-                    brightness=page_data.get("brightness"),
-                )
-                db.add(qualite)
-    except Exception:
-        logger.warning(
-            "Impossible de calculer les qualités pour document_id=%s", document_id
-        )
-        logger.warning(traceback.format_exc())
+    Le tableau est aligné sur l'ordre des uploads. Un tableau vide signifie
+    que le document n'a pas été analysé. Validation stricte avant transaction.
+    """
+    import math
+    try:
+        rows = json.loads(raw)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=422, detail="Qualités JSON invalides")
+    if not isinstance(rows, list) or len(rows) > file_count:
+        raise HTTPException(status_code=422, detail="Liste des qualités incompatible avec les fichiers")
+    rows = rows + [[] for _ in range(file_count - len(rows))]
+    allowed = ("blur", "skew", "noise_score", "black_pixel_ratio", "entropy", "brightness", "score")
+    cleaned = []
+    for pages in rows:
+        if not isinstance(pages, list) or len(pages) > 5000:
+            raise HTTPException(status_code=422, detail="Pages de qualité invalides")
+        seen = set()
+        valid_pages = []
+        for obj in pages:
+            if not isinstance(obj, dict) or type(obj.get("page")) is not int or obj["page"] < 1 or obj["page"] in seen:
+                raise HTTPException(status_code=422, detail="Numéro de page qualité invalide")
+            seen.add(obj["page"])
+            values = {"page": obj["page"]}
+            for name in allowed:
+                value = obj.get(name)
+                if value is not None:
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                        raise HTTPException(status_code=422, detail=f"Qualité numérique invalide : {name}")
+                    values[name] = float(value)
+            valid_pages.append(values)
+        cleaned.append(valid_pages)
+    return cleaned
+
+
+def _persist_manual_qualites(db, document_id: int, pages: list[dict]):
+    """Persistance sans recalcul, seulement après analyse explicite."""
+    for metrics in pages:
+        db.add(QualiteDocument(document_id=document_id, **metrics))
 
 
 def get_current_numero_user(
@@ -120,7 +130,7 @@ def _format_validation_errors(exc: ValidationError) -> str:
  
 router = APIRouter()
 
-@router.get("/textes", response_model=list[TexteResponse])
+@router.get("/textes", dependencies=[Depends(require_permission("page:textes"))], response_model=list[TexteResponse])
 def get_all_textes(db: db_dependency):
     result = (
         db.query(
@@ -167,7 +177,7 @@ class PaginatedTextesResponse(BaseModel):
     has_more: bool
 
 
-@router.get("/textes/paginated", response_model=PaginatedTextesResponse)
+@router.get("/textes/paginated", dependencies=[Depends(require_permission("page:textes"))], response_model=PaginatedTextesResponse)
 def get_textes_paginated(db: db_dependency, limit: int = 10, offset: int = 0):
     total = db.query(Texte.id).count()
 
@@ -229,7 +239,7 @@ def get_textes_paginated(db: db_dependency, limit: int = 10, offset: int = 0):
     )
 
 
-@router.get("/textes/{id}", response_model=TexteResponse)
+@router.get("/textes/{id}", dependencies=[Depends(require_permission("page:textes"))], response_model=TexteResponse)
 def get_texte_by_id(id: int, db: db_dependency):
     result = (
         db.query(
@@ -260,7 +270,7 @@ def get_texte_by_id(id: int, db: db_dependency):
     return data
 
 
-@router.get("/textes/{id}/liens-utiles", response_model=list[LienUtileResponse])
+@router.get("/textes/{id}/liens-utiles", dependencies=[Depends(require_published_or_permission("id"))], response_model=list[LienUtileResponse])
 def get_liens_utiles_by_texte_id(id: int, db: db_dependency):
     """Liste des liens utiles rattachés à un texte donné. Utilisé côté
     frontend pour précharger la section 'Liens utiles' en mode édition
@@ -273,10 +283,9 @@ def get_liens_utiles_by_texte_id(id: int, db: db_dependency):
     )
 
 
-@router.post("/add-texte", response_model=TexteResponse, status_code=201)
+@router.post("/add-texte", dependencies=[Depends(require_permission("page:add-texte"))], response_model=TexteResponse, status_code=201)
 def add_texte(
     db: db_dependency,
-    background_tasks: BackgroundTasks,
     texte: str = Form(
         ...,
         description="Champs du texte, sérialisés en JSON (mêmes clés que TexteCreate).",
@@ -289,11 +298,15 @@ def add_texte(
         "[]",
         description="Liste de liens utiles liés, sérialisée en JSON (voir LienUtileInput).",
     ),
+    qualites: str = Form("[]", description="Qualités des documents analysés manuellement, alignées sur files."),
+    operation_id: str | None = Form(None),
     files: List[UploadFile] = File(
         default_factory=list,
         description="Fichiers (images et/ou PDF) à rattacher au texte.",
     ),
 ):
+    manual_qualites = _parse_manual_qualites(qualites, len(files))
+    operation_id = str(uuid.UUID(operation_id)) if operation_id else None
     # ── Décodage des champs JSON imbriqués dans le formulaire ────────────────
     # /add-texte passe en multipart/form-data (pour transporter les fichiers
     # en même temps), donc le payload "texte" ne peut plus arriver comme
@@ -362,14 +375,14 @@ def add_texte(
         # ── Fichiers : sauvegarde disque (avec dédoublonnage) + ligne
         # `documents` + association `textes_documents` ──────────────────────
         documents_crees = []
-        for file in files:
+        for index, file in enumerate(files):
             metadata = persist_uploaded_file(file)
             document = Document(**metadata)
             db.add(document)
             db.flush()  # pour obtenir document.id sans clôturer la transaction
             db.add(Texte_Document(texte_id=nouveau_texte.id, document_id=document.id))
             # Calcul et persistance des statistiques de qualité du fichier
-            _persist_qualites(db, document.id, UPLOAD_DIR / document.nom)
+            _persist_manual_qualites(db, document.id, manual_qualites[index])
             documents_crees.append(document)
 
         # ── Références liées (table textes_reference) ───────────────────────
@@ -380,37 +393,55 @@ def add_texte(
         for lien in liens_utiles_payload:
             db.add(Liens_Utile(texte_id=nouveau_texte.id, **lien.dict()))
 
+        db.flush()
+        # Une transaction SQL non committée est conservée pendant l'indexation.
+        # Une erreur VLM/Chroma annule donc toutes les écritures relationnelles.
+        snapshot = _snapshot_texte_vectors(nouveau_texte.id)
+        _emit_ingest_progress(operation_id, {"type": "sql_ready"})
+        if nouveau_texte.contenu_html and nouveau_texte.contenu_html != "vide":
+            index_result = asyncio.run(sync_texte_vectors(
+                nouveau_texte.id, nouveau_texte.contenu_html,
+                [], operation_id, replace=False,
+            ))
+            chunks_indexed = index_result["chunks_indexed"]
+        else:
+            chunks_indexed = 0
+            _emit_ingest_progress(operation_id, {"type": "skipped"})
         db.commit()
-    except Exception:
-        db.rollback()
-        logger.error("Échec lors de la création du texte (ou de ses thèmes/fichiers/références/liens utiles)")
-        logger.error(traceback.format_exc())
-        raise HTTPException(
-            status_code=500,
-            detail="Le texte n'a pas pu être enregistré avec ses thèmes/fichiers/références/liens utiles.",
-        )
+    except Exception as exc:
+        _emit_ingest_progress(operation_id, {"type": "rollback_start"})
+        sql_rollback_error = None
+        try:
+            db.rollback()
+        except Exception as rollback_exc:
+            sql_rollback_error = str(rollback_exc)
+            logger.exception("Rollback PostgreSQL échoué")
+        restore_error = None
+        if "snapshot" in locals():
+            try:
+                _restore_texte_vectors(nouveau_texte.id, snapshot)
+            except Exception as restore_exc:
+                restore_error = str(restore_exc)
+                logger.exception("Compensation Chroma échouée lors de la création")
+        # Les fichiers ne participent pas à la transaction SQL.
+        for created in locals().get("documents_crees", []):
+            try:
+                (UPLOAD_DIR / Path(created.chemin_fichier).name).unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Nettoyage du fichier échoué")
+        message = f"Échec d'enregistrement/indexation : {exc}"
+        if restore_error:
+            message += f" ; ATTENTION : restauration Chroma échouée : {restore_error}"
+        if sql_rollback_error:
+            message += f" ; ATTENTION : rollback SQL échoué : {sql_rollback_error}"
+        _emit_ingest_progress(operation_id, {
+            "type": "rollback_done", "sql_ok": sql_rollback_error is None,
+            "chroma_ok": restore_error is None,
+        })
+        _emit_ingest_progress(operation_id, {"type": "error", "message": message})
+        raise HTTPException(status_code=500, detail=message) from exc
 
     db.refresh(nouveau_texte)
-
-    # ── Chunking RAG du contenu texte (éditeur Lexical) ──────────────────
-    # Uniquement à la création (pas sur update_texte) : découpe le contenu
-    # HTML en chunks sémantiques, les embedde et les indexe dans Chroma,
-    # tous marqués inclus=1 par défaut. Exécuté en tâche de fond pour ne
-    # pas retarder la réponse au frontend (appels LLM potentiellement
-    # longs) ; échec silencieux (best-effort, voir ingest_texte_content).
-    if nouveau_texte.contenu_html:
-        # Pas besoin de créer la queue de progression explicitement ici :
-        # _emit_ingest_progress (rag_route.py) la crée elle-même au premier
-        # event émis si elle n'existe pas encore, et stream_ingest_progress
-        # s'y abonne dès sa connexion — la queue bufferise donc déjà les
-        # tout premiers events même si le frontend se connecte après le
-        # démarrage de la tâche de fond ci-dessous.
-        background_tasks.add_task(
-            ingest_texte_content,
-            nouveau_texte.id,
-            nouveau_texte.contenu_html,
-            [d.nom for d in documents_crees],
-        )
 
     result_data = {
         **nouveau_texte.__dict__,
@@ -421,14 +452,14 @@ def add_texte(
     }
     result_data.pop("_sa_instance_state", None)
 
+    _emit_ingest_progress(operation_id, {"type": "done", "chunks_indexed": chunks_indexed})
     return result_data
 
 
-@router.put("/textes/{id}", response_model=TexteResponse)
+@router.put("/textes/{id}", dependencies=[Depends(require_permission("page:add-texte"))], response_model=TexteResponse)
 def update_texte(
     id: int,
     db: db_dependency,
-    background_tasks: BackgroundTasks,
     texte: str = Form(
         ...,
         description="Champs à modifier, sérialisés en JSON (mêmes clés que TexteUpdate, mise à jour partielle).",
@@ -452,6 +483,9 @@ def update_texte(
     # conservés + nouveaux), à ne prendre en compte QUE si `files_provided`
     # est vrai (voir plus bas). Un champ `File` multipart ne permet pas de
     # distinguer nativement "absent" de "envoyé vide", d'où ce flag explicite.
+    qualites: str = Form("[]", description="Qualités des documents analysés manuellement, alignées sur files."),
+    operation_id: str | None = Form(None),
+    reindex_lexical: bool = Form(False, description="Réindexer explicitement le contenu Lexical même inchangé."),
     files: List[UploadFile] = File(
         default_factory=list,
         description="Fichiers désormais associés au texte (existants + nouveaux).",
@@ -465,6 +499,10 @@ def update_texte(
     files_provided: bool = Form(
         False,
         description="True si `files` reflète l'état complet voulu des documents liés. False = documents liés inchangés.",
+    ),
+    existing_document_ids: str | None = Form(
+        None,
+        description="IDs de documents déjà liés, alignés sur files ; null pour un nouveau fichier.",
     ),
     # `rag` et `publish` sont des toggles d'état pilotés exclusivement par
     # leurs routes dédiées côté frontend (updateTexteRag / updateTextePublish).
@@ -482,7 +520,25 @@ def update_texte(
     ),
     numero_user: str | None = Depends(get_current_numero_user),
 ):
-    texte_obj = db.query(Texte).filter(Texte.id == id).first()
+    manual_qualites = _parse_manual_qualites(qualites, len(files))
+    operation_id = str(uuid.UUID(operation_id)) if operation_id else None
+    # Le nouvel éditeur fournit une identité SQL explicite par fichier.
+    # Aucun ID pour les nouveaux uploads. Les anciens clients restent
+    # compatibles (fallback sur nom + taille plus bas).
+    linked_ids = None
+    if existing_document_ids is not None:
+        try:
+            linked_ids = json.loads(existing_document_ids)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Identifiants de documents invalides")
+        if (
+            not isinstance(linked_ids, list)
+            or len(linked_ids) != len(files)
+            or any(value is not None and (type(value) is not int or value <= 0) for value in linked_ids)
+            or len({value for value in linked_ids if value is not None}) != len([value for value in linked_ids if value is not None])
+        ):
+            raise HTTPException(status_code=422, detail="Identifiants de documents incohérents")
+    texte_obj = db.query(Texte).filter(Texte.id == id).with_for_update().first()
     if not texte_obj:
         raise HTTPException(status_code=404, detail="Texte introuvable")
 
@@ -617,6 +673,7 @@ def update_texte(
         for lien in liens_utiles_payload:
             db.add(Liens_Utile(texte_id=id, **lien.dict()))
 
+    newly_uploaded_paths: list[Path] = []
     # ── Documents liés (tables textes_documents / documents) ─────────────────
     # Rien n'est touché ici si `files_provided` n'est pas explicitement à
     # True (cas des updates ponctuelles comme publish/rag) : on ne veut
@@ -642,30 +699,46 @@ def update_texte(
         # Candidats à la suppression : réduit au fil des correspondances trouvées.
         documents_non_retrouves = {document.id: document for document in documents_lies_actuels}
 
-        for file in files:
+        for index, file in enumerate(files):
             content = file.file.read()
             taille = len(content)
             nom = file.filename
 
-            match_id = next(
-                (
-                    doc_id
-                    for doc_id, document in documents_non_retrouves.items()
-                    if document.nom == nom and document.taille_octets == taille
-                ),
-                None,
-            )
+            if linked_ids is not None:
+                # Les IDs sont prioritaires sur nom/taille : un nouveau fichier
+                # identique à un ancien reste bien un nouveau document.
+                match_id = linked_ids[index]
+                if match_id is not None and match_id not in documents_non_retrouves:
+                    raise HTTPException(status_code=422, detail="Document non associé au texte")
+            else:
+                match_id = next(
+                    (
+                        doc_id
+                        for doc_id, document in documents_non_retrouves.items()
+                        if document.nom == nom and document.taille_octets == taille
+                    ),
+                    None,
+                )
 
             if match_id is not None:
                 # Même nom + même taille : fichier inchangé, on le retire des
                 # candidats à la suppression et on ne recrée rien.
                 documents_non_retrouves.pop(match_id)
+                # Une réanalyse manuelle d'un document existant remplace
+                # ses qualités à la sauvegarde. Sans analyse, on ne touche pas
+                # aux métriques historiquement enregistrées.
+                if manual_qualites[index]:
+                    db.query(QualiteDocument).filter(
+                        QualiteDocument.document_id == match_id
+                    ).delete(synchronize_session=False)
+                    _persist_manual_qualites(db, match_id, manual_qualites[index])
                 continue
 
             # Nouveau fichier : sauvegarde disque (avec dédoublonnage) + nouvelle
             # ligne `documents`, liée au texte.
             dest_path = get_unique_path(UPLOAD_DIR, nom)
             dest_path.write_bytes(content)
+            newly_uploaded_paths.append(dest_path)
             relative_path = f"uploads/{dest_path.name}"
 
             document = Document(
@@ -680,7 +753,7 @@ def update_texte(
             db.flush()  # pour obtenir document.id sans clôturer la transaction
             db.add(Texte_Document(texte_id=id, document_id=document.id))
             # Calcul et persistance des statistiques de qualité du fichier
-            _persist_qualites(db, document.id, dest_path)
+            _persist_manual_qualites(db, document.id, manual_qualites[index])
 
         # Documents restés sans correspondance dans le payload = retirés côté
         # client : on détache l'association ; ils seront supprimés plus bas s'ils
@@ -692,76 +765,71 @@ def update_texte(
                 Texte_Document.document_id.in_(document_ids_retires),
             ).delete(synchronize_session=False)
 
+        # Unlink uniquement : les fichiers et lignes documents restent conservés.
+    # AUCUN commit avant le succès du traitement vectoriel.
+    contenu_html_change = (
+        "contenu_html" in data and texte_obj.contenu_html != contenu_html_avant
+    )
+    snapshot = None
+    try:
+        db.flush()
+        _emit_ingest_progress(operation_id, {"type": "sql_ready"})
+        if reindex_lexical:
+            noms_documents_lies = [
+                d.nom for d in (
+                    db.query(Document)
+                    .join(Texte_Document, Texte_Document.document_id == Document.id)
+                    .filter(Texte_Document.texte_id == id).all()
+                ) if d.nom
+            ]
+            snapshot = _snapshot_texte_vectors(id)
+            previous_meta = snapshot.get("metadatas") or []
+            # Préserve une exclusion RAG explicite lors d'une réindexation.
+            inclus = 0 if previous_meta and all(
+                meta and meta.get("inclus", 1) == 0 for meta in previous_meta
+            ) else 1
+            result_index = asyncio.run(sync_texte_vectors(
+                id, texte_obj.contenu_html, [],
+                operation_id, replace=True, inclus=inclus,
+            ))
+            chunks_indexed = result_index["chunks_indexed"]
+        else:
+            chunks_indexed = 0
+            _emit_ingest_progress(operation_id, {"type": "skipped"})
         db.commit()
-
-        # Nettoyage des documents détachés ci-dessus devenus orphelins (plus
-        # liés à aucun autre texte) : supprime le fichier physique + la ligne.
-        if document_ids_retires:
-            documents_encore_utilises = {
-                row[0]
-                for row in (
-                    db.query(Texte_Document.document_id)
-                    .filter(Texte_Document.document_id.in_(document_ids_retires))
-                    .distinct()
-                    .all()
-                )
-            }
-            document_ids_orphelins = document_ids_retires - documents_encore_utilises
-
-            if document_ids_orphelins:
-                documents_orphelins = (
-                    db.query(Document).filter(Document.id.in_(document_ids_orphelins)).all()
-                )
-                for document in documents_orphelins:
-                    delete_file_from_disk(document.chemin_fichier)
-
-                # Les lignes `qualites_documents` référencent `documents` via une
-                # FK sans cascade : il faut les supprimer avant de pouvoir
-                # supprimer les documents eux-mêmes, sinon PostgreSQL lève
-                # ForeignKeyViolation (qualites_documents_document_id_fkey).
-                db.query(QualiteDocument).filter(
-                    QualiteDocument.document_id.in_(document_ids_orphelins)
-                ).delete(synchronize_session=False)
-
-                db.query(Document).filter(Document.id.in_(document_ids_orphelins)).delete(
-                    synchronize_session=False
-                )
-                db.commit()
-    else:
-        db.commit()
+    except Exception as exc:
+        _emit_ingest_progress(operation_id, {"type": "rollback_start"})
+        sql_rollback_error = None
+        try:
+            db.rollback()
+        except Exception as rollback_exc:
+            sql_rollback_error = str(rollback_exc)
+            logger.exception("Rollback PostgreSQL échoué")
+        restore_error = None
+        if snapshot is not None:
+            try:
+                _restore_texte_vectors(id, snapshot)
+            except Exception as restore_exc:
+                restore_error = str(restore_exc)
+                logger.exception("Compensation Chroma échouée lors de la modification")
+        for path in newly_uploaded_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Nettoyage du fichier échoué")
+        message = f"Échec de modification/indexation : {exc}"
+        if restore_error:
+            message += f" ; ATTENTION : restauration Chroma échouée : {restore_error}"
+        if sql_rollback_error:
+            message += f" ; ATTENTION : rollback SQL échoué : {sql_rollback_error}"
+        _emit_ingest_progress(operation_id, {
+            "type": "rollback_done", "sql_ok": sql_rollback_error is None,
+            "chroma_ok": restore_error is None,
+        })
+        _emit_ingest_progress(operation_id, {"type": "error", "message": message})
+        raise HTTPException(status_code=500, detail=message) from exc
 
     db.refresh(texte_obj)
-
-    # ── Ré-indexation RAG si le contenu a changé ─────────────────────────
-    # Ne se déclenche QUE si contenu_html a réellement changé (comparaison
-    # avec le snapshot pris avant application des modifications) — inutile
-    # de tout re-chunker/re-embedder si seuls le titre, la catégorie ou un
-    # document joint ont été modifiés. `payload.contenu_html` peut être
-    # absent du JSON reçu (update partiel) : dans ce cas `contenu_html_avant`
-    # reste la valeur actuelle après refresh, donc aucun changement détecté
-    # à tort.
-    contenu_html_change = (
-        "contenu_html" in data
-        and texte_obj.contenu_html != contenu_html_avant
-    )
-    if contenu_html_change:
-        print(f"[texte:{texte_obj.id}] contenu modifié — ré-indexation RAG complète programmée")
-        noms_documents_lies = [
-            d.nom
-            for d in (
-                db.query(Document)
-                .join(Texte_Document, Texte_Document.document_id == Document.id)
-                .filter(Texte_Document.texte_id == texte_obj.id)
-                .all()
-            )
-            if d.nom
-        ]
-        background_tasks.add_task(
-            reindex_texte_content,
-            texte_obj.id,
-            texte_obj.contenu_html,
-            noms_documents_lies,
-        )
 
     categorie = db.query(Categorie).filter(Categorie.id == texte_obj.categorie_id).first()
     statut = db.query(Statut).filter(Statut.id == texte_obj.statut_id).first()
@@ -781,10 +849,11 @@ def update_texte(
     }
     result_data.pop("_sa_instance_state", None)
 
+    _emit_ingest_progress(operation_id, {"type": "done", "chunks_indexed": chunks_indexed})
     return result_data
 
 
-@router.delete("/textes", status_code=200)
+@router.delete("/textes", dependencies=[Depends(require_permission("page:add-texte"))], status_code=200)
 def delete_textes(payload: DeleteTextesPayload, db: db_dependency):
     if not payload.ids:
         raise HTTPException(status_code=400, detail="Aucun identifiant fourni")
@@ -804,15 +873,8 @@ def delete_textes(payload: DeleteTextesPayload, db: db_dependency):
     document_ids_lies = [d.id for d in documents_lies]
     document_noms_lies = [d.nom for d in documents_lies if d.nom]
 
-    # ── Qualités des documents liés à ces textes ─────────────────────────
-    # Supprimées ici (indépendamment du fait que le document lui-même
-    # devienne orphelin ou non), comme demandé : la suppression d'un texte
-    # entraîne la suppression des lignes qualites_documents de ses documents.
-    if document_ids_lies:
-        db.query(QualiteDocument).filter(
-            QualiteDocument.document_id.in_(document_ids_lies)
-        ).delete(synchronize_session=False)
-
+    # Les documents et leurs métriques de qualité ne sont pas supprimés :
+    # ils peuvent être partagés ou réassociés à un autre texte douanier.
     # Pas de cascade garantie côté base de données : on nettoie explicitement
     # toutes les tables d'association avant de supprimer les textes eux-mêmes.
     db.query(Texte_Document).filter(Texte_Document.texte_id.in_(texte_ids)).delete(
@@ -852,8 +914,8 @@ def delete_textes(payload: DeleteTextesPayload, db: db_dependency):
     for texte_id in texte_ids:
         cleanup_rag_data_for_texte(texte_id)
 
-    for nom in document_noms_lies:
-        cleanup_rag_data(nom)
+    # Les PDF/images liés ne sont pas des sources vectorielles ; ne jamais
+    # supprimer leurs données par nom, y compris si partagés avec d’autres textes.
 
     # NB : la suppression des documents eux-mêmes (lignes `documents` +
     # fichiers physiques) quand ils deviennent orphelins (plus liés à

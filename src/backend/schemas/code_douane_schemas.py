@@ -27,8 +27,14 @@ class ChapitreIn(_Named):
     description: str = ""
 
 
+class SectionIn(_Named):
+    chapitre_id: int
+    description: str = ""
+
+
 class ArticleIn(_Named):
     chapitre_id: int
+    section_id: Optional[int] = None
     titre: Optional[str] = Field(default=None, min_length=3)  # facultatif
     contenu: str = Field(min_length=10)
 
@@ -51,11 +57,21 @@ class ArticleIn(_Named):
 class ArticleOut(BaseModel):
     id: int
     chapitre_id: int
+    section_id: Optional[int] = None
     numero: str
     titre: Optional[str] = None
     contenu: str
     indexed: bool = False  # True si le vecteur Chroma correspond au contenu actuel
     indexed_at: Optional[datetime] = None
+
+
+class SectionOut(BaseModel):
+    id: int
+    chapitre_id: int
+    numero: str
+    titre: str
+    description: str = ""
+    articles: List[ArticleOut] = []
 
 
 class ChapitreOut(BaseModel):
@@ -64,7 +80,8 @@ class ChapitreOut(BaseModel):
     numero: str
     titre: str
     description: str = ""
-    articles: List[ArticleOut] = []
+    articles: List[ArticleOut] = []  # articles directs uniquement
+    sections: List[SectionOut] = []
 
 
 class TitreOut(BaseModel):

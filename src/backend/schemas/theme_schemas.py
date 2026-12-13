@@ -19,4 +19,6 @@ class ThemeResponse(BaseModel):
     slug: str | None = None
     couleur: str | None = None
     sous_themes: list[ThemeResponse] = []
+    parent_id: int | None = None
+    textes_concernes: int = 0
     model_config = {"from_attributes": True}

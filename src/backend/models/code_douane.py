@@ -1,7 +1,7 @@
 """
 code_douane.py
 ──────────────
-Modèles SQLAlchemy du Code des douanes : Titre > Chapitre > Article.
+Modèles SQLAlchemy du Code : Titre > Chapitre > [Section] > Article.
 
 Un article = un chunk dans Chroma (id "article:{id}"). Pour savoir si le
 vecteur est à jour, on stocke sur l'article :
@@ -50,6 +50,11 @@ class ChapitreDouane(Base):
     description = Column(Text, nullable=False, default="")
 
     titre_parent = relationship("TitreDouane", back_populates="chapitres")
+    sections = relationship(
+        "SectionDouane", back_populates="chapitre_parent",
+        cascade="all, delete-orphan", passive_deletes=True,
+        order_by="SectionDouane.id",
+    )
     articles = relationship(
         "ArticleDouane",
         back_populates="chapitre_parent",
@@ -57,6 +62,20 @@ class ChapitreDouane(Base):
         passive_deletes=True,
         order_by="ArticleDouane.id",
     )
+
+
+class SectionDouane(Base):
+    __tablename__ = "code_douane_sections"
+
+    id = Column(Integer, primary_key=True, index=True)
+    chapitre_id = Column(Integer, ForeignKey("code_douane_chapitres.id", ondelete="CASCADE"), nullable=False, index=True)
+    numero = Column(String, nullable=False)
+    titre = Column(String, nullable=False)
+    description = Column(Text, nullable=False, default="")
+
+    chapitre_parent = relationship("ChapitreDouane", back_populates="sections")
+    # Une section supprimée est vide d'articles après leur détachement explicite dans la route.
+    articles = relationship("ArticleDouane", back_populates="section_parent", order_by="ArticleDouane.id")
 
 
 class ArticleDouane(Base):
@@ -69,6 +88,7 @@ class ArticleDouane(Base):
         nullable=False,
         index=True,
     )
+    section_id = Column(Integer, ForeignKey("code_douane_sections.id", ondelete="SET NULL"), nullable=True, index=True)
     numero = Column(String, nullable=False)
     titre = Column(String, nullable=True)  # intitulé de l'article (facultatif)
     contenu = Column(Text, nullable=False)
@@ -78,3 +98,4 @@ class ArticleDouane(Base):
     indexed_at = Column(DateTime, nullable=True)
 
     chapitre_parent = relationship("ChapitreDouane", back_populates="articles")
+    section_parent = relationship("SectionDouane", back_populates="articles")

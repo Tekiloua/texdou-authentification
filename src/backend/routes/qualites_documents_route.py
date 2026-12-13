@@ -1,3 +1,5 @@
+from src.backend.services.prompt_service import render_prompt
+from src.backend.auth.permissions import require_permission
 """
 qualites_documents_route.py
 ───────────────────────────
@@ -24,7 +26,7 @@ from typing import List
 import cv2
 import httpx
 import numpy as np
-from fastapi import APIRouter, File as FastAPIFile, HTTPException, UploadFile
+from fastapi import Depends, APIRouter, File as FastAPIFile, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pdf2image import convert_from_path
 from pdf2image.pdf2image import pdfinfo_from_path
@@ -36,17 +38,8 @@ from src.backend.schemas.qualites_documents_schemas import (
     QualiteDocumentListResponse,
     QualiteDocumentResponse,
 )
-# Réutilisation telle quelle de la logique VLM + config OpenRouter de
-# rag_route.py (même modèle d'extraction, même client HTTP, même clé) —
-# on ne veut pas de deuxième implémentation de l'appel OpenRouter à
-# maintenir en parallèle.
-from src.backend.routes.rag_route import (
-    OPENROUTER_API_KEY,
-    OPENROUTER_CHAT_URL,
-    _HEADERS,
-    _call_with_retry,
-    _extract_page_text,
-)
+# Réutilisation du moteur d'extraction VLM configuré pour le fournisseur sélectionné.
+from src.backend.routes.rag_route import _call_with_retry, _extract_page_text
 
 logger = logging.getLogger(__name__)
 
@@ -296,10 +289,6 @@ def _sse(event: dict) -> str:
 # Même modèle que le chunking RAG par défaut, dédié séparément ici pour
 # pouvoir l'ajuster indépendamment (prompts différents, pas de contrainte
 # de fidélité au texte source comme pour le chunking).
-SUMMARY_KEYWORDS_MODEL = os.getenv(
-    "OPENROUTER_SUMMARY_MODEL", "google/gemini-3.1-flash-lite"
-)
-
 SUMMARY_PROMPT = """Tu vas résumer un texte juridique.
 
 Règles :
@@ -331,21 +320,11 @@ Texte :
 
 
 async def _call_llm_text(prompt: str) -> str:
-    if not OPENROUTER_API_KEY:
-        raise RuntimeError("OPENROUTER_API_KEY manquant.")
-
-    payload = {
-        "model": SUMMARY_KEYWORDS_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-    }
-    async with httpx.AsyncClient(timeout=90.0) as client:
-        resp = await client.post(OPENROUTER_CHAT_URL, json=payload, headers=_HEADERS)
-    if resp.status_code != 200:
-        raise RuntimeError(
-            f"Erreur LLM ({SUMMARY_KEYWORDS_MODEL}) {resp.status_code}: {resp.text}"
-        )
-
-    data = resp.json()
+    """Utilise le fournisseur configuré pour le chunking (OpenRouter ou Ollama)."""
+    from src.backend.services.model_transport import request_usage
+    data = await request_usage(
+        "chunking", {"messages": [{"role": "user", "content": prompt}]}, timeout=90.0
+    )
     content = (data["choices"][0].get("message") or {}).get("content")
     if content is None:
         raise RuntimeError("Réponse LLM vide (content=None).")
@@ -355,7 +334,7 @@ async def _call_llm_text(prompt: str) -> str:
 async def _summarize_text(texte: str) -> str | None:
     """Best-effort : ne doit jamais faire échouer le flux SSE en cas d'erreur."""
     try:
-        return await _call_with_retry(_call_llm_text, SUMMARY_PROMPT.format(texte=texte))
+        return await _call_with_retry(_call_llm_text, render_prompt("summary", texte=texte))
     except Exception:
         logger.exception("analyze_stream : échec du résumé")
         return None
@@ -365,7 +344,7 @@ async def _extract_keywords(texte: str, nombre: int = 5) -> list[str] | None:
     """Best-effort : ne doit jamais faire échouer le flux SSE en cas d'erreur."""
     try:
         raw = await _call_with_retry(
-            _call_llm_text, KEYWORDS_PROMPT.format(texte=texte, nombre=nombre)
+            _call_llm_text, render_prompt("keywords", texte=texte, nombre=nombre)
         )
     except Exception:
         logger.exception("analyze_stream : échec de l'extraction des mots-clés")
@@ -521,8 +500,7 @@ async def _analyze_stream(file_path: Path, filename: str):
         })
 
 
-@router.post(
-    "/qualites-documents/analyze-stream",
+@router.post("/qualites-documents/analyze-stream", dependencies=[Depends(require_permission("page:add-texte"))],
     summary="Analyse en direct (SSE) d'un fichier avant enregistrement du texte",
 )
 async def analyze_stream(file: UploadFile = FastAPIFile(...)):
@@ -579,8 +557,7 @@ class GenerateSummaryKeywordsResponse(BaseModel):
     keywords: List[str] | None = None
 
 
-@router.post(
-    "/qualites-documents/generate-summary-keywords",
+@router.post("/qualites-documents/generate-summary-keywords", dependencies=[Depends(require_permission("page:add-texte"))],
     response_model=GenerateSummaryKeywordsResponse,
     summary="Génère un résumé et des mots-clés combinés à partir des textes déjà extraits de plusieurs fichiers",
 )
@@ -663,7 +640,7 @@ async def _suggest_metadata(texte: str) -> MetadataSuggestionResponse:
     faire échouer toute la requête (le front n'affiche alors simplement pas
     les bannières de suggestion)."""
     try:
-        raw = await _call_with_retry(_call_llm_text, METADATA_PROMPT.format(texte=texte))
+        raw = await _call_with_retry(_call_llm_text, render_prompt("metadata", texte=texte))
     except Exception:
         logger.exception("generate-metadata-suggestions : échec de l'appel LLM")
         return MetadataSuggestionResponse()
@@ -697,8 +674,7 @@ async def _suggest_metadata(texte: str) -> MetadataSuggestionResponse:
     )
 
 
-@router.post(
-    "/qualites-documents/generate-metadata-suggestions",
+@router.post("/qualites-documents/generate-metadata-suggestions", dependencies=[Depends(require_permission("page:add-texte"))],
     response_model=MetadataSuggestionResponse,
     summary="Génère des suggestions de préremplissage (titre, classification, informations complémentaires)",
 )
@@ -717,8 +693,7 @@ async def generate_metadata_suggestions(payload: GenerateMetadataSuggestionsPayl
 # Routes FastAPI (lecture seule — les écritures sont faites dans document_route)
 # =============================================================================
 
-@router.get(
-    "/qualites-documents/document/{document_id}",
+@router.get("/qualites-documents/document/{document_id}", dependencies=[Depends(require_permission("settings:documents"))],
     response_model=QualiteDocumentListResponse,
     summary="Qualités par document",
 )
@@ -738,8 +713,7 @@ def get_qualites_by_document(document_id: int, db: db_dependency):
     return QualiteDocumentListResponse(document_id=document_id, pages=rows)
 
 
-@router.get(
-    "/qualites-documents/{id}",
+@router.get("/qualites-documents/{id}", dependencies=[Depends(require_permission("settings:documents"))],
     response_model=QualiteDocumentResponse,
     summary="Qualité d'une ligne",
 )
@@ -751,8 +725,7 @@ def get_qualite_by_id(id: int, db: db_dependency):
     return row
 
 
-@router.get(
-    "/qualites-documents",
+@router.get("/qualites-documents", dependencies=[Depends(require_permission("settings:documents"))],
     response_model=List[QualiteDocumentResponse],
     summary="Toutes les qualités",
 )

@@ -1,8 +1,12 @@
+from src.backend.auth.permissions import require_permission
+import logging
+
 from fastapi import APIRouter, HTTPException, Depends
 from src.backend.db.database import db_dependency
 from src.backend.models.conversation import Conversation
 from src.backend.models.message import Message, RoleEnum
-from src.backend.models.consommation import Consommation
+from src.backend.services.llm_quota_service import quota_status, record_usage, QuotaAccountingError, selected_model_usage
+from src.backend.services.model_config_service import get_models
 from src.backend.schemas.message_schemas import (
     MessageCreate,
     MessageResponse,
@@ -13,7 +17,26 @@ from src.backend.models.user import User
 from src.backend.rag.rag_openrouter import call_openrouter
 from src.backend.rag.rag_retriever import build_context_block
 
-router = APIRouter(prefix="/conversations/{conversation_id}/messages", tags=["messages"])
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/conversations/{conversation_id}/messages", tags=["messages"], dependencies=[Depends(require_permission("page:chatbot"))])
+
+
+def _discard_failed_user_message(db, message_id: int) -> None:
+    """Supprime le message déjà enregistré si l'envoi complet a échoué.
+
+    Le frontend retire alors son message optimiste : sans ce nettoyage,
+    le message réapparaîtrait au prochain chargement de la conversation.
+    """
+    try:
+        db.rollback()
+        message = db.get(Message, message_id)
+        if message is not None:
+            db.delete(message)
+            db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Impossible d'annuler le message utilisateur %s", message_id)
 
 
 def _get_conversation_or_404(conversation_id: int, user_id: int, db) -> Conversation:
@@ -73,6 +96,10 @@ async def send_message(
     """
     _get_conversation_or_404(conversation_id, current_user.id, db)
 
+    # Modèle sélectionné au début de la requête pour la génération.
+    state = quota_status(db, current_user)
+    cfg = get_models()[selected_model_usage(state)]
+
     # 1 — Sauvegarder le message utilisateur
     user_msg = Message(
         conversation_id=conversation_id,
@@ -104,42 +131,48 @@ async def send_message(
     # improviser depuis ses connaissances générales.
     try:
         context = await build_context_block(payload.contenu)
-    except RuntimeError as e:
-        print(f"[RAG retrieval ERROR] {e}")
-        context = ""
+    except HTTPException:
+        _discard_failed_user_message(db, user_msg.id)
+        raise
+    except Exception as e:
+        _discard_failed_user_message(db, user_msg.id)
+        raise HTTPException(status_code=503, detail=f"Recherche RAG indisponible : {e}") from e
 
     # 4 — Appel OpenRouter (async), contraint au contexte récupéré
     try:
-        resultat_llm = await call_openrouter(history_payload, context=context)
+        resultat_llm = await call_openrouter(history_payload, context=context, model_cfg=cfg)
+        record_usage(current_user.id, current_user.numero, state["generation"], resultat_llm, "generation")
+    except QuotaAccountingError as e:
+        _discard_failed_user_message(db, user_msg.id)
+        raise HTTPException(status_code=503, detail=str(e)) from e
     except RuntimeError as e:
-        # On rollback le message user pour ne pas polluer la BDD
-        # (optionnel selon la stratégie souhaitée)
-        print(f"[OpenRouter ERROR] {e}")  # visible dans les logs uvicorn
-        raise HTTPException(status_code=502, detail=str(e))
+        _discard_failed_user_message(db, user_msg.id)
+        logger.warning("Échec de génération IA : %s", e)
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    except Exception as e:
+        _discard_failed_user_message(db, user_msg.id)
+        logger.exception("Erreur inattendue pendant la génération IA")
+        raise HTTPException(status_code=502, detail="La génération IA a échoué.") from e
 
-    reponse_texte = resultat_llm["content"]
-    input_tokens = resultat_llm["input_tokens"]
-    output_tokens = resultat_llm["output_tokens"]
+    reponse_texte = resultat_llm.get("content")
+    if not isinstance(reponse_texte, str) or not reponse_texte.strip():
+        _discard_failed_user_message(db, user_msg.id)
+        raise HTTPException(status_code=502, detail="Le modèle IA n'a pas renvoyé de réponse valide.")
 
-    # 4 — Sauvegarder la réponse de l'assistant
+    # 5 — Sauvegarder la réponse de l'assistant
     assistant_msg = Message(
         conversation_id=conversation_id,
         role=RoleEnum.assistant,
         contenu=reponse_texte,
     )
-    db.add(assistant_msg)
-
-    # 5 — Enregistrer la consommation de tokens (historique indépendant du user,
-    #     identifié par son numero, pas par son id — survit à la suppression du compte)
-    consommation = Consommation(
-        input=input_tokens,
-        output=output_tokens,
-        numero=current_user.numero,
-    )
-    db.add(consommation)
-
-    db.commit()
-    db.refresh(assistant_msg)
+    try:
+        db.add(assistant_msg)
+        db.commit()
+        db.refresh(assistant_msg)
+    except Exception as e:
+        _discard_failed_user_message(db, user_msg.id)
+        logger.exception("Impossible d'enregistrer la réponse du chatbot")
+        raise HTTPException(status_code=503, detail="Impossible d'enregistrer la réponse du chatbot.") from e
 
     return ChatResponse(
         user_message=user_msg,

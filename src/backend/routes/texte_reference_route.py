@@ -1,4 +1,5 @@
-from fastapi import APIRouter, HTTPException
+from src.backend.auth.permissions import require_permission, require_published_or_permission
+from fastapi import Depends, APIRouter, HTTPException
 from src.backend.db.database import db_dependency
 from src.backend.models import Texte_Reference
 from src.backend.schemas.texte_reference_schemas import (
@@ -13,7 +14,7 @@ router = APIRouter()
 # ── GET /textes/{texte_id}/references ────────────────────────────────────────
 # Retourne toutes les références liées à un texte donné.
 @router.get(
-    "/textes/{texte_id}/references",
+    "/textes/{texte_id}/references", dependencies=[Depends(require_published_or_permission())],
     response_model=list[TexteReferenceResponse],
 )
 def get_references_by_texte(texte_id: int, db: db_dependency):
@@ -28,7 +29,7 @@ def get_references_by_texte(texte_id: int, db: db_dependency):
 
 # ── GET /textes-references ────────────────────────────────────────────────────
 # Retourne toutes les références (toutes textes confondus).
-@router.get("/textes-references", response_model=list[TexteReferenceResponse])
+@router.get("/textes-references", dependencies=[Depends(require_permission("page:textes"))], response_model=list[TexteReferenceResponse])
 def get_all_textes_references(db: db_dependency):
     return (
         db.query(Texte_Reference)
@@ -38,7 +39,7 @@ def get_all_textes_references(db: db_dependency):
 
 
 # ── GET /textes-references/{id} ───────────────────────────────────────────────
-@router.get("/textes-references/{id}", response_model=TexteReferenceResponse)
+@router.get("/textes-references/{id}", dependencies=[Depends(require_permission("page:textes"))], response_model=TexteReferenceResponse)
 def get_texte_reference_by_id(id: int, db: db_dependency):
     reference = (
         db.query(Texte_Reference)
@@ -51,8 +52,7 @@ def get_texte_reference_by_id(id: int, db: db_dependency):
 
 
 # ── POST /textes-references ───────────────────────────────────────────────────
-@router.post(
-    "/textes-references",
+@router.post("/textes-references", dependencies=[Depends(require_permission("page:add-texte"))],
     response_model=TexteReferenceResponse,
     status_code=201,
 )
@@ -65,7 +65,7 @@ def add_texte_reference(payload: TexteReferenceCreate, db: db_dependency):
 
 
 # ── PUT /textes-references/{id} ───────────────────────────────────────────────
-@router.put("/textes-references/{id}", response_model=TexteReferenceResponse)
+@router.put("/textes-references/{id}", dependencies=[Depends(require_permission("page:add-texte"))], response_model=TexteReferenceResponse)
 def update_texte_reference(
     id: int, payload: TexteReferenceUpdate, db: db_dependency
 ):
@@ -84,7 +84,7 @@ def update_texte_reference(
 
 
 # ── DELETE /textes-references/{id} ────────────────────────────────────────────
-@router.delete("/textes-references/{id}", status_code=200)
+@router.delete("/textes-references/{id}", dependencies=[Depends(require_permission("page:add-texte"))], status_code=200)
 def delete_texte_reference(id: int, db: db_dependency):
     reference = (
         db.query(Texte_Reference).filter(Texte_Reference.id == id).first()

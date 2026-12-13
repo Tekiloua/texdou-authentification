@@ -1,3 +1,4 @@
+from src.backend.auth.permissions import require_permission
 from fastapi import APIRouter, HTTPException
 from src.backend.db.database import db_dependency
 from src.backend.models.conversation import Conversation
@@ -13,7 +14,7 @@ from src.backend.routes.user_route import get_current_user
 from src.backend.models.user import User
 from fastapi import Depends
 
-router = APIRouter(prefix="/conversations", tags=["conversations"])
+router = APIRouter(prefix="/conversations", tags=["conversations"], dependencies=[Depends(require_permission("page:chatbot"))])
 
 
 # ─── LISTE DES CONVERSATIONS DE L'UTILISATEUR CONNECTÉ ───────────────────────

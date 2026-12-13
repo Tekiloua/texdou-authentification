@@ -17,7 +17,11 @@ from src.backend.models.texte import Texte
 from src.backend.models.theme import Theme
 from src.backend.models.user import User
 from src.backend.models.signataire import Signataire
-from src.backend.models.code_douane import TitreDouane, ChapitreDouane, ArticleDouane
+from src.backend.models.code_douane import TitreDouane, ChapitreDouane, SectionDouane, ArticleDouane
+from src.backend.models.access import Access
+from src.backend.models.modele import Modele, RagIndexState, RagReindexJob
+
+from src.backend.models.prompt import Prompt, PromptVersion
 
 from sqlalchemy import engine_from_config
 from sqlalchemy import pool

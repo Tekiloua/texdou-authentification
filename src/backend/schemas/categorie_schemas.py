@@ -19,4 +19,6 @@ class CategorieResponse(BaseModel):
     couleur: str | None = None
     sous_categories: list[CategorieResponse] = []
 
+    parent_id: int | None = None
+    textes_concernes: int = 0
     model_config = {"from_attributes": True}

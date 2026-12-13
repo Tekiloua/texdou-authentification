@@ -1,8 +1,9 @@
+from src.backend.auth.permissions import require_permission
 from datetime import datetime
 from pathlib import Path
 from typing import List
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import Depends, APIRouter, File, HTTPException, UploadFile
 
 from src.backend.db.database import db_dependency
 from src.backend.models import Document, Texte_Document
@@ -71,7 +72,7 @@ def persist_uploaded_file(file: UploadFile) -> dict:
 
 
 # ─── GET /documents ───────────────────────────────────────────────────────────
-@router.get("/documents", response_model=List[DocumentResponse])
+@router.get("/documents", dependencies=[Depends(require_permission("settings:documents"))], response_model=List[DocumentResponse])
 def get_all_documents(db: db_dependency):
     return db.query(Document).all()
 
@@ -82,7 +83,7 @@ def get_all_documents(db: db_dependency):
 # Placée avant GET /documents/{id} par convention, mais l'ordre n'a pas
 # d'incidence ici : {id} est typé int, "orphelins" ne peut donc pas matcher
 # ce paramètre.
-@router.get("/documents/orphelins", response_model=List[DocumentResponse])
+@router.get("/documents/orphelins", dependencies=[Depends(require_permission("settings:documents"))], response_model=List[DocumentResponse])
 def get_documents_orphelins(db: db_dependency):
     document_ids_utilises = db.query(Texte_Document.document_id).distinct()
     return (
@@ -94,7 +95,7 @@ def get_documents_orphelins(db: db_dependency):
 
 
 # ─── GET /documents/{id} ──────────────────────────────────────────────────────
-@router.get("/documents/{id}", response_model=DocumentResponse)
+@router.get("/documents/{id}", dependencies=[Depends(require_permission("settings:documents"))], response_model=DocumentResponse)
 def get_document_by_id(id: int, db: db_dependency):
     result = db.query(Document).filter(Document.id == id).first()
     if not result:
@@ -106,7 +107,7 @@ def get_document_by_id(id: int, db: db_dependency):
 # Upload autonome (hors création de texte) : un ou plusieurs fichiers,
 # chacun devient une ligne `documents`. Utile par ex. pour un futur écran de
 # gestion de documents indépendant d'un texte.
-@router.post("/documents/upload", response_model=List[DocumentResponse], status_code=201)
+@router.post("/documents/upload", dependencies=[Depends(require_permission("settings:documents"))], response_model=List[DocumentResponse], status_code=201)
 def upload_documents(db: db_dependency, files: List[UploadFile] = File(...)):
     if not files:
         raise HTTPException(status_code=400, detail="Aucun fichier fourni")
@@ -126,7 +127,7 @@ def upload_documents(db: db_dependency, files: List[UploadFile] = File(...)):
 
 
 # ─── DELETE /documents/{id} ───────────────────────────────────────────────────
-@router.delete("/documents/{id}", status_code=200)
+@router.delete("/documents/{id}", dependencies=[Depends(require_permission("settings:documents"))], status_code=200)
 def delete_document(id: int, db: db_dependency):
     document = db.query(Document).filter(Document.id == id).first()
     if not document:
@@ -139,7 +140,7 @@ def delete_document(id: int, db: db_dependency):
         synchronize_session=False
     )
     delete_file_from_disk(document.chemin_fichier)
-    cleanup_rag_data(document.nom)
+    # Les pièces jointes ne sont pas indexées directement.
 
     db.delete(document)
     db.commit()
@@ -147,7 +148,7 @@ def delete_document(id: int, db: db_dependency):
 
 
 # ─── DELETE /documents (suppression multiple) ─────────────────────────────────
-@router.delete("/documents", status_code=200)
+@router.delete("/documents", dependencies=[Depends(require_permission("settings:documents"))], status_code=200)
 def delete_documents(payload: DeleteDocumentsPayload, db: db_dependency):
     if not payload.ids:
         raise HTTPException(status_code=400, detail="Aucun identifiant fourni")
@@ -155,7 +156,7 @@ def delete_documents(payload: DeleteDocumentsPayload, db: db_dependency):
     documents = db.query(Document).filter(Document.id.in_(payload.ids)).all()
     for document in documents:
         delete_file_from_disk(document.chemin_fichier)
-        cleanup_rag_data(document.nom)
+        # Les pièces jointes ne sont pas indexées directement.
 
     db.query(Texte_Document).filter(Texte_Document.document_id.in_(payload.ids)).delete(
         synchronize_session=False
@@ -177,7 +178,7 @@ def delete_documents(payload: DeleteDocumentsPayload, db: db_dependency):
 # (table Texte_Document). Utilisée par le frontend juste après la
 # suppression d'un ou plusieurs textes, pour nettoyer les documents devenus
 # orphelins (auparavant fait automatiquement côté delete_textes).
-@router.delete("/documents/orphelins/{id}", status_code=200)
+@router.delete("/documents/orphelins/{id}", dependencies=[Depends(require_permission("settings:documents"))], status_code=200)
 def delete_document_orphelin(id: int, db: db_dependency):
     document = db.query(Document).filter(Document.id == id).first()
     if not document:
@@ -196,7 +197,7 @@ def delete_document_orphelin(id: int, db: db_dependency):
         )
 
     delete_file_from_disk(document.chemin_fichier)
-    cleanup_rag_data(document.nom)
+    # Les pièces jointes ne sont pas indexées directement.
     db.query(QualiteDocument).filter(QualiteDocument.document_id == id).delete(
         synchronize_session=False
     )

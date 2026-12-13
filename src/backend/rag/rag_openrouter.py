@@ -10,17 +10,20 @@ sont définies, elles sont automatiquement utilisées par httpx.
 """
 
 import os
+import logging
 import httpx
 # from dotenv import load_dotenv
 from src.backend import config  # noqa: F401
 
 # load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
-modele = "deepseek/deepseek-v4-flash"
-# Modèle par défaut — changeable via variable d'env
-DEFAULT_MODEL = os.getenv("OPENROUTER_MODEL", modele)
+from src.backend.services.model_config_service import get_models
+from src.backend.services.model_transport import headers
+from src.backend.services.llm_usage import token_usage
 
 # Prompt système RAG strict : le modèle ne doit répondre qu'à partir du
 # contexte fourni (extrait de la base de connaissance ChromaDB), jamais
@@ -73,8 +76,9 @@ def build_messages_payload(history: list[dict], context: str = "") -> list[dict]
     `history` est une liste de dicts {"role": "user"|"assistant", "content": str}
     issus de la BDD (messages déjà sauvegardés + le nouveau message user).
     """
+    from src.backend.services.prompt_service import render_prompt
     system_content = (
-        SYSTEM_PROMPT_RAG.format(context=context) if context else SYSTEM_PROMPT_NO_CONTEXT
+        render_prompt("rag", context=context) if context else render_prompt("no_context")
     )
     return [{"role": "system", "content": system_content}, *history]
 
@@ -90,7 +94,7 @@ def _build_client_kwargs() -> dict:
     return kwargs
 
 
-async def call_openrouter(history: list[dict], model: str = DEFAULT_MODEL, context: str = "") -> dict:
+async def call_openrouter(history: list[dict], model: str | None = None, context: str = "", *, model_cfg: dict | None = None) -> dict:
     """
     Envoie l'historique à OpenRouter et retourne la réponse + les infos de consommation.
 
@@ -112,49 +116,70 @@ async def call_openrouter(history: list[dict], model: str = DEFAULT_MODEL, conte
         RuntimeError si l'API répond avec une erreur ou si le proxy est
         inaccessible.
     """
-    if not OPENROUTER_API_KEY:
-        raise RuntimeError("OPENROUTER_API_KEY manquant dans les variables d'environnement.")
+    cfg = model_cfg or get_models()["chat"]
+    provider = cfg["provider"]
 
     payload = {
-        "model": model,
+        "model": model or cfg["model_id"],
         "messages": build_messages_payload(history, context=context),
     }
 
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        # Optionnel mais recommandé par OpenRouter pour les analytics
-        "HTTP-Referer": os.getenv("APP_URL", "http://localhost:8000"),
-        "X-Title": os.getenv("APP_NAME", "MonApp"),
-    }
+    request_headers = headers(provider)
 
     try:
-        async with httpx.AsyncClient(**_build_client_kwargs()) as client:
-            response = await client.post(OPENROUTER_BASE_URL, json=payload, headers=headers)
+        async with httpx.AsyncClient(**(_build_client_kwargs() if provider == "openrouter" else {"timeout": 60.0, "trust_env": False})) as client:
+            response = await client.post(cfg["api_url"], json=payload, headers=request_headers)
     except httpx.ProxyError as e:
-        raise RuntimeError(f"Erreur de connexion au proxy ({"PROXY_URL"}) : {e}") from e
+        raise RuntimeError(f"Erreur de connexion au proxy : {e}") from e
     except httpx.ConnectError as e:
-        raise RuntimeError(f"Impossible de se connecter à OpenRouter : {e}") from e
+        raise RuntimeError(f"Impossible de se connecter au fournisseur IA : {e}") from e
 
     if response.status_code != 200:
         raise RuntimeError(
-            f"OpenRouter error {response.status_code}: {response.text}"
+            f"Erreur fournisseur IA {response.status_code}: {response.text}"
         )
 
-    data = response.json()
-
     try:
-        content = data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError) as e:
-        raise RuntimeError(f"Réponse OpenRouter inattendue : {data}") from e
+        data = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Le fournisseur IA a renvoyé une réponse JSON invalide.") from exc
 
-    # OpenRouter renvoie un objet "usage" (compatible format OpenAI)
-    usage = data.get("usage", {}) or {}
-    input_tokens = usage.get("prompt_tokens", 0)
-    output_tokens = usage.get("completion_tokens", 0)
+    # Une réponse HTTP 200 peut contenir content=null (modèle de raisonnement,
+    # génération interrompue, sortie sans texte...). Ne jamais transmettre
+    # ce NULL à la colonne messages.contenu, qui est NOT NULL.
+    try:
+        choice = data["choices"][0]
+        message = choice["message"]
+        content = message.get("content")
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        logger.warning("Réponse IA sans message exploitable : modèle=%s", payload["model"])
+        raise RuntimeError("Le fournisseur IA n'a pas renvoyé de message valide.") from exc
+
+    if not isinstance(content, str) or not content.strip():
+        finish_reason = choice.get("finish_reason")
+        logger.warning(
+            "Réponse IA vide : modèle=%s, fournisseur=%s, finish_reason=%s, "
+            "usage=%s, reasoning_present=%s, refusal_present=%s",
+            payload["model"], provider, finish_reason,
+            data.get("usage"), bool(message.get("reasoning")), bool(message.get("refusal")),
+        )
+        if finish_reason == "length":
+            raise RuntimeError(
+                "Le modèle IA a atteint sa limite de génération sans produire de texte. "
+                "Vérifiez les paramètres du modèle et son budget de raisonnement."
+            )
+        raise RuntimeError(
+            "Le modèle IA n'a renvoyé aucun texte exploitable. "
+            "Vérifiez le modèle configuré et les journaux du backend."
+        )
+
+    usage = token_usage(data, payload)
+    input_tokens = usage["input_tokens"]
+    output_tokens = usage["output_tokens"]
 
     return {
         "content": content,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
+        "estimated": usage["estimated"],
     }

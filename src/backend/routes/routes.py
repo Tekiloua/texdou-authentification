@@ -1,3 +1,4 @@
+from src.backend.auth.permissions import require_permission
 from fastapi import APIRouter, HTTPException, Depends, Cookie, Response, File, UploadFile
 from fastapi.security import HTTPBearer
 from src.backend.models import (
@@ -19,7 +20,7 @@ security = HTTPBearer()
 
 
 # ─── UPLOAD ────────────────────────────────────────────────────────────────────
-@router.post("/upload-file")
+@router.post("/upload-file", dependencies=[Depends(require_permission("page:add-texte"))])
 async def upload_file(file: UploadFile = File(...)):
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     file_path = UPLOAD_DIR / file.filename
@@ -29,7 +30,7 @@ async def upload_file(file: UploadFile = File(...)):
 
 # ─── DONNÉES ───────────────────────────────────────────────────────────────────
 
-@router.get("/liens-utiles")
+@router.get("/liens-utiles", dependencies=[Depends(require_permission("page:textes"))])
 def get_all_liens_utiles(db: db_dependency):
     return db.query(Liens_Utile).all()
 
@@ -60,7 +61,7 @@ def get_all_liens_utiles(db: db_dependency):
 #     ]
 
 
-@router.get("/latest-documents")
+@router.get("/latest-documents", dependencies=[Depends(require_permission("page:apercu"))])
 def get_latest_documents(db: db_dependency):
     """Retourne les 10 derniers textes (par id décroissant)."""
     textes = (
@@ -82,7 +83,7 @@ def get_latest_documents(db: db_dependency):
     ]
 
 
-@router.get("/stats")
+@router.get("/stats", dependencies=[Depends(require_permission("page:apercu"))])
 def get_stats(db: db_dependency):
     """Retourne le nombre total de textes et le nombre de textes en vigueur (statut_id == 1)."""
     total   = db.query(func.count(Texte.id)).scalar()

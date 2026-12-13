@@ -1,3 +1,5 @@
+from src.backend.services.prompt_service import render_prompt
+from src.backend.auth.permissions import require_permission
 """
 rag_route.py
 ────────────
@@ -35,6 +37,9 @@ import html as html_lib
 import json
 import os
 import random
+import queue
+import threading
+import uuid
 import re
 from pathlib import Path
 
@@ -60,27 +65,109 @@ router = APIRouter(prefix="/rag", tags=["rag"])
 
 # ─── Streaming de progression de l'indexation RAG (chunking/embedding) ────
 # Le chunking sémantique + l'embedding + l'upsert Chroma d'un texte
-# s'exécutent en tâche de fond (BackgroundTasks, voir texte_route.py) après
-# que la réponse HTTP de création/mise à jour du texte est déjà repartie
-# côté client. Pour que le terminal de publication du frontend puisse
-# afficher la PROGRESSION RÉELLE de cette tâche (et pas une simulation), on
-# publie chaque étape dans une file asyncio dédiée au texte_id, qu'un
-# endpoint SSE (GET /rag/ingest-progress/{texte_id}) se contente de
-# retransmettre au fur et à mesure.
-_ingest_progress_queues: dict[int, "asyncio.Queue[dict]"] = {}
+# La sauvegarde SQL attend désormais la fin du traitement vectoriel.
+# Les étapes sont publiées par operation_id dans des files thread-safe ;
+# l'interface écoute les événements en SSE pendant la requête de sauvegarde.
+# Chaque opération dispose de sa propre file : pas de mélange entre deux sauvegardes.
+_ingest_progress_queues: dict[str, "queue.Queue[dict]"] = {}
+_ingest_progress_lock = threading.Lock()
 
 
-def _emit_ingest_progress(texte_id: int, event: dict) -> None:
-    """Publie un event de progression pour ce texte. Crée la file si elle
-    n'existe pas encore — la tâche de fond (BackgroundTasks) peut démarrer
-    avant que le frontend n'ait eu le temps d'ouvrir le flux SSE ; dans ce
-    cas, la file bufferise les premiers events plutôt que de les perdre,
-    et le endpoint SSE s'y abonne dès sa connexion."""
-    queue = _ingest_progress_queues.get(texte_id)
-    if queue is None:
-        queue = asyncio.Queue()
-        _ingest_progress_queues[texte_id] = queue
-    queue.put_nowait(event)
+def _get_progress_queue(operation_id: str) -> "queue.Queue[dict]":
+    with _ingest_progress_lock:
+        return _ingest_progress_queues.setdefault(str(operation_id), queue.Queue())
+
+
+
+def _emit_ingest_progress(operation_id: int | str | None, event: dict) -> None:
+    """File thread-safe : les routes FastAPI sync émettent depuis un worker."""
+    if operation_id is not None:
+        _get_progress_queue(str(operation_id)).put_nowait(event)
+
+
+@router.get(
+    "/operation-progress/{operation_id}",
+    dependencies=[Depends(require_permission("page:add-texte"))],
+    summary="Progression SSE d'une publication ou modification de texte",
+)
+async def stream_operation_progress(operation_id: str):
+    try:
+        uuid.UUID(operation_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=422, detail="Identifiant d'opération invalide")
+    events = _get_progress_queue(operation_id)
+
+    async def generator():
+        try:
+            while True:
+                try:
+                    item = events.get_nowait()
+                except queue.Empty:
+                    yield ": heartbeat\n\n"
+                    await asyncio.sleep(0.5)
+                    continue
+                yield f"data: {json.dumps(item)}\n\n"
+                if item.get("type") in ("done", "error"):
+                    break
+        finally:
+            with _ingest_progress_lock:
+                if _ingest_progress_queues.get(operation_id) is events:
+                    _ingest_progress_queues.pop(operation_id, None)
+
+    return StreamingResponse(generator(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+    })
+
+
+def _snapshot_texte_vectors(texte_id: int) -> dict:
+    """Sauvegarde les vecteurs avant mutation, pour restaurer Chroma en cas d'échec SQL/VLM."""
+    return _collection.get(
+        where={"texte_id": texte_id},
+        include=["embeddings", "documents", "metadatas"],
+    )
+
+
+def _restore_texte_vectors(texte_id: int, snapshot: dict) -> None:
+    """Compensation Chroma ; propage toute erreur (ne pas annoncer un rollback fictif)."""
+    _collection.delete(where={"texte_id": texte_id})
+    ids = snapshot.get("ids") or []
+    if ids:
+        vectors = snapshot.get("embeddings")
+        if vectors is None:
+            raise RuntimeError("Sauvegarde des embeddings manquante")
+        _collection.upsert(
+            ids=ids,
+            embeddings=[list(v) for v in vectors],
+            documents=snapshot.get("documents") or [""] * len(ids),
+            metadatas=snapshot.get("metadatas") or [{} for _ in ids],
+        )
+
+
+def _delete_texte_vectors_strict(texte_id: int) -> None:
+    """Contrairement au cleanup historique, une erreur doit interrompre l'opération."""
+    _collection.delete(where={"texte_id": texte_id})
+
+
+async def sync_texte_vectors(
+    texte_id: int, html_content: str | None, document_names: list[str],
+    operation_id: str | None, *, replace: bool, inclus: int = 1,
+) -> dict:
+    """Indexation avant COMMIT SQL ; la route se charge de confirmer ou compenser."""
+    result = await ingest_texte_content(
+        texte_id, html_content, document_names,
+        progress_id=operation_id, emit_terminal=False, raise_errors=True,
+        inclus=inclus,
+    )
+    # On garde les anciens vecteurs pendant chunking/embedding : pas de trou
+    # dans la recherche. Après l'upsert, retirer seulement les chunks obsolètes.
+    if replace:
+        _emit_ingest_progress(operation_id, {"type": "cleanup_start"})
+        current_ids = _collection.get(where={"texte_id": texte_id}).get("ids") or []
+        produced = set(result.get("ids") or [])
+        stale = [vector_id for vector_id in current_ids if vector_id not in produced]
+        if stale:
+            _collection.delete(ids=stale)
+    return result
 
 
 def _unique_path_in(directory: Path, filename: str) -> Path:
@@ -116,15 +203,17 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
 
-VISION_MODEL = os.getenv("OPENROUTER_VISION_MODEL", "google/gemini-3.1-flash-lite")
+from src.backend.services.model_config_service import get_model, get_model_url, get_active_index, get_active_index_url, get_active_index_provider
+from src.backend.services.model_transport import request_usage, post_compatible, vectors
+from src.backend.rag.collection_proxy import ActiveCollectionProxy
 # Modèle dédié au chunking, indépendant du VLM. Qwen est un modèle
 # "thinking" : il peut consommer tout son budget de tokens en raisonnement
 # interne avant même de commencer à écrire le JSON de sortie, ce qui produit
 # des réponses content=None (finish_reason="length") ou du JSON tronqué.
 # Les protections existantes (_try_repair_truncated_json, fallback
 # _fallback_chunk_by_paragraphs sur content=None) couvrent déjà ce cas.
-CHUNKING_MODEL = os.getenv("OPENROUTER_CHUNKING_MODEL", "google/gemini-3.1-flash-lite")
-EMBEDDING_MODEL = os.getenv("OPENROUTER_EMBEDDING_MODEL", "perplexity/pplx-embed-v1-4b")
+
+
 
 # On sort du dossier actuel (src/backend/routes/ par ex.) pour aller dans
 # {racine du projet}/rag/, avec ses trois sous-dossiers dédiés.
@@ -144,7 +233,7 @@ _HEADERS = {
 }
 
 _chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-_collection = _chroma_client.get_or_create_collection(name="documents")
+_collection = ActiveCollectionProxy()
 
 ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
 
@@ -300,27 +389,20 @@ async def _call_with_retry(coro_fn, *args, **kwargs):
 # ─── Appels OpenRouter ────────────────────────────────────────────────────
 
 async def _extract_page_text(image_b64: str, mime: str) -> str:
-    if not OPENROUTER_API_KEY:
-        raise RuntimeError("OPENROUTER_API_KEY manquant.")
 
     payload = {
-        "model": VISION_MODEL,
+        "model": get_model("vision"),
         "messages": [
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": EXTRACTION_PROMPT},
+                    {"type": "text", "text": render_prompt("ocr")},
                     {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{image_b64}"}},
                 ],
             }
         ],
     }
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(OPENROUTER_CHAT_URL, json=payload, headers=_HEADERS)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Erreur extraction ({VISION_MODEL}) {resp.status_code}: {resp.text}")
-
-    data = resp.json()
+    data = await request_usage("vision", payload)
     message = data["choices"][0].get("message", {}) or {}
     content = message.get("content")
     if content is None:
@@ -337,19 +419,14 @@ async def _chunk_with_llm(texte: str) -> list[str]:
         return []
 
     payload = {
-        "model": CHUNKING_MODEL,
-        "messages": [{"role": "user", "content": CHUNKING_PROMPT.format(texte=texte)}],
+        "model": get_model("chunking"),
+        "messages": [{"role": "user", "content": render_prompt("chunking", texte=texte)}],
         # Le JSON de sortie peut être volumineux (tableaux répétés, en-têtes
         # dupliqués) ; un max_tokens trop bas tronque la réponse en plein
         # milieu d'une chaîne et invalide le JSON. On force une valeur large.
         "max_tokens": CHUNKING_MAX_TOKENS,
     }
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(OPENROUTER_CHAT_URL, json=payload, headers=_HEADERS)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Erreur chunking ({CHUNKING_MODEL}) {resp.status_code}: {resp.text}")
-
-    data = resp.json()
+    data = await request_usage("chunking", payload)
     message = data["choices"][0].get("message", {}) or {}
     content = message.get("content")
     if content is None:
@@ -490,14 +567,9 @@ def _fallback_chunk_by_paragraphs(text: str, target_size: int = 600) -> list[str
 async def _embed_texts(texts: list[str]) -> list[list[float]]:
     if not texts:
         return []
-    payload = {"model": EMBEDDING_MODEL, "input": texts}
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.post(OPENROUTER_EMBEDDINGS_URL, json=payload, headers=_HEADERS)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Erreur embedding ({EMBEDDING_MODEL}) {resp.status_code}: {resp.text}")
-    data = resp.json()["data"]
-    ordered = sorted(data, key=lambda item: item["index"])
-    return [item["embedding"] for item in ordered]
+    data = await post_compatible(get_active_index_url(), get_active_index_provider(),
+        {"model": get_active_index()[1], "input": texts}, timeout=120)
+    return vectors(data, len(texts))
 
 
 async def _embed_texts_batched(
@@ -795,11 +867,13 @@ async def _ingest_file(path: Path) -> dict:
 
 # ─── Route FastAPI ─────────────────────────────────────────────────────────
 
-@router.post("/upload")
+@router.post("/upload", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
 async def upload_and_index(
     files: list[UploadFile],
     current_user: User = Depends(get_current_user),
 ):
+    raise HTTPException(status_code=410, detail="Indexation directe des PDF/images désactivée. Seul le contenu Lexical d’un texte douanier peut être indexé.")
+
     """
     Upload un ou plusieurs PDF/images, extrait leur texte (Markdown),
     les découpe en chunks sémantiques, et les indexe dans Chroma.
@@ -872,51 +946,57 @@ async def ingest_texte_content(
     texte_id: int,
     html_content: str | None,
     document_names: list[str] | None = None,
+    *, progress_id: int | str | None = None,
+    emit_terminal: bool = True,
+    raise_errors: bool = False,
+    inclus: int = 1,
 ) -> dict:
     """
     Découpe en chunks sémantiques le contenu HTML d'un texte juridique
     (rédigé dans l'éditeur Lexical), les embedde et les indexe dans Chroma.
 
-    `document_names` : noms des fichiers PDF/image uploadés et liés à ce
-    texte (Document.nom). Quand fourni, la metadata "source" de TOUS les
-    chunks reprend le nom du PREMIER fichier de la liste (document_names[0]),
-    même si plusieurs fichiers (PDF et/ou images) sont liés au texte — le
-    contenu Lexical fusionne déjà tous les fichiers en un seul texte, donc
-    une seule source cohérente est utilisée plutôt qu'une répartition entre
-    fichiers. Si la liste est vide/absente, fallback sur "texte-{id}".
+    `document_names` est ignoré pour l'identité vectorielle : les chunks
+    proviennent exclusivement de Lexical, identifiés par `texte_id`.
 
     Appelé après la création d'un texte (POST /add-texte) : tous les chunks
     obtenus sont marqués inclus=1 par défaut dans la base vectorielle,
     exactement comme pour un document uploadé (voir _ingest_file_classic).
 
-    Best-effort : ne lève jamais d'exception (appelé en tâche de fond,
-    ne doit jamais faire échouer la création du texte elle-même).
+    Mode historique : les erreurs sont journalisées et renvoyées.
+    Mode transactionnel (raise_errors=True) : les erreurs sont propagées
+    pour que la route annule sa transaction SQL et restaure Chroma.
     """
+    target = progress_id if progress_id is not None else texte_id
     plain_text = _html_to_plain_text(html_content or "")
-    if not plain_text.strip():
-        _emit_ingest_progress(texte_id, {"type": "done", "chunks_indexed": 0})
-        return {"texte_id": texte_id, "chunks_indexed": 0}
+    if not plain_text.strip() or plain_text.strip().lower() == "vide":
+        if emit_terminal:
+            _emit_ingest_progress(target, {"type": "done", "chunks_indexed": 0})
+        return {"texte_id": texte_id, "chunks_indexed": 0, "ids": []}
 
+    # Les fichiers liés ne déterminent jamais la provenance des chunks Lexical.
     document_names = [n for n in (document_names or []) if n]
 
     try:
         print(f"[texte:{texte_id}] chunking sémantique du contenu en cours...")
-        _emit_ingest_progress(texte_id, {"type": "chunking_start"})
+        _emit_ingest_progress(target, {"type": "chunking_start"})
         chunks = await _call_with_retry(_chunk_with_llm, plain_text)
         print(f"[texte:{texte_id}] chunking terminé ({len(chunks)} chunks)")
         _emit_ingest_progress(
-            texte_id, {"type": "chunking_done", "chunks_total": len(chunks)}
+            target, {"type": "chunking_done", "chunks_total": len(chunks)}
         )
 
         if not chunks:
-            _emit_ingest_progress(texte_id, {"type": "done", "chunks_indexed": 0})
+            if raise_errors and plain_text.strip():
+                raise RuntimeError("Aucun chunk généré pour un contenu non vide")
+            if emit_terminal:
+                _emit_ingest_progress(target, {"type": "done", "chunks_indexed": 0})
             return {"texte_id": texte_id, "chunks_indexed": 0}
 
         print(f"[texte:{texte_id}] embedding en cours ({len(chunks)} chunks)...")
 
         def _on_embed_batch(batch_num: int, total_batches: int, done: int, total: int):
             _emit_ingest_progress(
-                texte_id,
+                target,
                 {
                     "type": "embedding_progress",
                     "batch": batch_num,
@@ -928,59 +1008,44 @@ async def ingest_texte_content(
 
         vectors = await _embed_texts_batched(chunks, on_batch_done=_on_embed_batch)
 
-        # ── Résolution de la source par chunk ────────────────────────────
-        # Un id Chroma dérivé UNIQUEMENT du nom de fichier entrerait en
-        # collision avec les chunks du même fichier indexés via
-        # /rag/upload (même stem -> mêmes ids -> upsert qui écrase). On
-        # préfixe donc toujours par "texte{id}-", même quand la source
-        # affichée est un nom de fichier.
-        def _source_for(i: int) -> str:
-            # Tous les chunks partagent la même source : le premier fichier
-            # lié au texte (document_names[0]) s'il y en a un, sinon
-            # "texte-{id}". `i` n'est plus utilisé pour varier la source
-            # (voir docstring ci-dessus).
-            if not document_names:
-                return _texte_source_name(texte_id)
-            return document_names[0]
-
-        ids = [
-            f"texte{texte_id}-{_safe_stem(Path(_source_for(i)))}-chunk{i + 1}"
-            for i in range(len(chunks))
-        ]
+        # Un texte SQL = une seule source logique, indépendamment des PDF liés.
+        ids = [f"texte{texte_id}-lexical-chunk{i + 1}" for i in range(len(chunks))]
         metadatas = [
             {
-                "source": _source_for(i),
+                "source": _texte_source_name(texte_id),
+                "source_type": "lexical",
                 "texte_id": texte_id,
                 "chunk_index": i + 1,
-                # Inclus par défaut dans les recherches RAG, comme pour les
-                # documents uploadés (voir POST /rag/toggle-inclusion pour
-                # décocher explicitement).
-                "inclus": 1,
+                "inclus": inclus,
             }
             for i in range(len(chunks))
         ]
         def _on_upsert_batch(done: int, total: int):
             _emit_ingest_progress(
-                texte_id,
+                target,
                 {"type": "upsert_progress", "chunks_upserted": done, "chunks_total": total},
             )
 
         _upsert_chroma_batched(ids, vectors, chunks, metadatas, on_batch_done=_on_upsert_batch)
 
         print(f"[texte:{texte_id}] indexation terminée, {len(chunks)} chunks indexés")
-        _emit_ingest_progress(
-            texte_id, {"type": "done", "chunks_indexed": len(chunks)}
-        )
+        if emit_terminal:
+            _emit_ingest_progress(
+                target, {"type": "done", "chunks_indexed": len(chunks)}
+            )
 
         return {
             "texte_id": texte_id,
             "chunks_indexed": len(chunks),
+            "ids": ids,
         }
     except Exception as e:
         # Best-effort : on log et on n'interrompt jamais l'appelant (tâche
         # de fond déclenchée après la création réussie du texte).
         print(f"[texte:{texte_id}] échec de l'indexation RAG du contenu : {e}")
-        _emit_ingest_progress(texte_id, {"type": "error", "message": str(e)})
+        if raise_errors:
+            raise
+        _emit_ingest_progress(target, {"type": "error", "message": str(e)})
         return {"texte_id": texte_id, "chunks_indexed": 0, "error": str(e)}
 
 
@@ -1015,7 +1080,7 @@ async def reindex_texte_content(
     return await ingest_texte_content(texte_id, html_content, document_names)
 
 
-@router.get("/ingest-progress/{texte_id}", summary="Flux SSE de progression de l'indexation RAG d'un texte")
+@router.get("/ingest-progress/{texte_id}", dependencies=[Depends(require_permission("page:bdd-vectorielle"))], summary="Flux SSE de progression de l'indexation RAG d'un texte")
 async def stream_ingest_progress(texte_id: int):
     """
     Retransmet en direct (Server-Sent Events) la progression du chunking
@@ -1033,15 +1098,16 @@ async def stream_ingest_progress(texte_id: int):
     `ingest_texte_content` — le flux ne reste donc jamais ouvert
     indéfiniment sans raison.
     """
-    queue = _ingest_progress_queues.get(texte_id)
-    if queue is None:
-        queue = asyncio.Queue()
-        _ingest_progress_queues[texte_id] = queue
+    events = _get_progress_queue(str(texte_id))
 
     async def event_generator():
         try:
             while True:
-                event = await queue.get()
+                try:
+                    event = events.get_nowait()
+                except queue.Empty:
+                    await asyncio.sleep(0.3)
+                    continue
                 yield f"data: {json.dumps(event)}\n\n"
                 if event.get("type") in ("done", "error"):
                     break
@@ -1050,8 +1116,9 @@ async def stream_ingest_progress(texte_id: int):
             # nouveau flux a été ouvert entre-temps pour le même texte_id
             # (ex: reconnexion), on ne veut pas lui couper l'herbe sous le
             # pied en supprimant SA queue par erreur.
-            if _ingest_progress_queues.get(texte_id) is queue:
-                _ingest_progress_queues.pop(texte_id, None)
+            with _ingest_progress_lock:
+                if _ingest_progress_queues.get(str(texte_id)) is events:
+                    _ingest_progress_queues.pop(str(texte_id), None)
 
     return StreamingResponse(
         event_generator(),
@@ -1145,12 +1212,52 @@ def get_inclus_status_for_sources(noms_fichiers: list[str]) -> dict[str, bool]:
     return status
 
 
+class TexteInclusionPayload(BaseModel):
+    texte_id: int
+    inclus: int
+
+
+@router.post("/toggle-texte-inclusion", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
+def toggle_texte_inclusion(payload: TexteInclusionPayload):
+    if payload.inclus not in (0, 1) or payload.texte_id <= 0:
+        raise HTTPException(status_code=422, detail="Paramètres invalides")
+    data = _collection.get(where={"texte_id": payload.texte_id}, include=["metadatas"])
+    ids = []
+    metas = []
+    for vector_id, meta in zip(data.get("ids") or [], data.get("metadatas") or []):
+        meta = meta or {}
+        if meta.get("source_type") != "lexical":
+            continue
+        ids.append(vector_id)
+        metas.append({**meta, "inclus": payload.inclus})
+    if not ids:
+        raise HTTPException(status_code=409, detail="Ce texte n'a pas de vecteurs Lexical actifs")
+    _collection.update(ids=ids, metadatas=metas)
+    return {"texte_id": payload.texte_id, "chunks_updated": len(ids), "inclus": payload.inclus}
+
+
+@router.get("/textes-inclusion-status", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
+def textes_inclusion_status(ids: str):
+    try:
+        texte_ids = [int(token) for token in ids.split(",") if token.strip()]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Identifiants invalides") from exc
+    if len(texte_ids) > 1000:
+        raise HTTPException(status_code=422, detail="Trop de textes demandés")
+    output = {}
+    for texte_id in texte_ids:
+        data = _collection.get(where={"texte_id": texte_id}, include=["metadatas"])
+        metas = [m or {} for m in (data.get("metadatas") or []) if (m or {}).get("source_type") == "lexical"]
+        output[str(texte_id)] = {"indexed": bool(metas), "inclus": bool(metas) and any(m.get("inclus", 1) == 1 for m in metas)}
+    return output
+
+
 class RagInclusionTogglePayload(BaseModel):
     sources: list[str]
     inclus: int  # 0 ou 1
 
 
-@router.post("/toggle-inclusion")
+@router.post("/toggle-inclusion", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
 async def toggle_rag_inclusion(
     payload: RagInclusionTogglePayload,
     current_user: User = Depends(get_current_user),
@@ -1169,7 +1276,7 @@ async def toggle_rag_inclusion(
     return {"inclus": payload.inclus, "chunks_updated": total, "details": updated}
 
 
-@router.get("/inclusion-status")
+@router.get("/inclusion-status", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
 async def get_rag_inclusion_status(
     sources: str,
     current_user: User = Depends(get_current_user),
