@@ -394,19 +394,7 @@ def add_texte(
             db.add(Liens_Utile(texte_id=nouveau_texte.id, **lien.dict()))
 
         db.flush()
-        # Une transaction SQL non committée est conservée pendant l'indexation.
-        # Une erreur VLM/Chroma annule donc toutes les écritures relationnelles.
-        snapshot = _snapshot_texte_vectors(nouveau_texte.id)
-        _emit_ingest_progress(operation_id, {"type": "sql_ready"})
-        if nouveau_texte.contenu_html and nouveau_texte.contenu_html != "vide":
-            index_result = asyncio.run(sync_texte_vectors(
-                nouveau_texte.id, nouveau_texte.contenu_html,
-                [], operation_id, replace=False,
-            ))
-            chunks_indexed = index_result["chunks_indexed"]
-        else:
-            chunks_indexed = 0
-            _emit_ingest_progress(operation_id, {"type": "skipped"})
+        chunks_indexed = 0
         db.commit()
     except Exception as exc:
         _emit_ingest_progress(operation_id, {"type": "rollback_start"})
@@ -774,28 +762,7 @@ def update_texte(
     try:
         db.flush()
         _emit_ingest_progress(operation_id, {"type": "sql_ready"})
-        if reindex_lexical:
-            noms_documents_lies = [
-                d.nom for d in (
-                    db.query(Document)
-                    .join(Texte_Document, Texte_Document.document_id == Document.id)
-                    .filter(Texte_Document.texte_id == id).all()
-                ) if d.nom
-            ]
-            snapshot = _snapshot_texte_vectors(id)
-            previous_meta = snapshot.get("metadatas") or []
-            # Préserve une exclusion RAG explicite lors d'une réindexation.
-            inclus = 0 if previous_meta and all(
-                meta and meta.get("inclus", 1) == 0 for meta in previous_meta
-            ) else 1
-            result_index = asyncio.run(sync_texte_vectors(
-                id, texte_obj.contenu_html, [],
-                operation_id, replace=True, inclus=inclus,
-            ))
-            chunks_indexed = result_index["chunks_indexed"]
-        else:
-            chunks_indexed = 0
-            _emit_ingest_progress(operation_id, {"type": "skipped"})
+        chunks_indexed = 0
         db.commit()
     except Exception as exc:
         _emit_ingest_progress(operation_id, {"type": "rollback_start"})
@@ -905,25 +872,13 @@ def delete_textes(payload: DeleteTextesPayload, db: db_dependency):
     )
     db.commit()
 
-    # ── Nettoyage Chroma ──────────────────────────────────────────────────
-    # 1. Chunks issus du contenu propre de chaque texte (éditeur Lexical,
-    #    voir ingest_texte_content / cleanup_rag_data_for_texte).
-    # 2. Chunks issus des documents PDF/image liés (voir cleanup_rag_data).
-    # Best-effort : chaque fonction est déjà tolérante aux erreurs et ne
-    # doit jamais faire échouer la suppression déjà committée ci-dessus.
-    for texte_id in texte_ids:
-        cleanup_rag_data_for_texte(texte_id)
+    if payload.delete_vector_copy:
+        from src.backend.routes.chroma_route import delete_origin_copies
+        try:
+            delete_origin_copies(texte_ids)
+        except Exception as exc:
+            return {"deleted": deleted, "vector_error": str(exc)}
 
-    # Les PDF/images liés ne sont pas des sources vectorielles ; ne jamais
-    # supprimer leurs données par nom, y compris si partagés avec d’autres textes.
-
-    # NB : la suppression des documents eux-mêmes (lignes `documents` +
-    # fichiers physiques) quand ils deviennent orphelins (plus liés à
-    # aucun texte) n'est pas effectuée automatiquement ici. Elle reste
-    # gérée côté frontend via un appel explicite à la route
-    # DELETE /documents/orphelins/{id} (voir document_route.py), qui
-    # supprime aussi les qualités et les chunks Chroma restants pour ce
-    # document (par sécurité, en plus du nettoyage déjà fait ci-dessus).
     return {"deleted": deleted}
 
 @router.get("/textes-publics", response_model=list[TexteResponse])

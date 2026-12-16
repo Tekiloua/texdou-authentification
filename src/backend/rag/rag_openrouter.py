@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
 from src.backend.services.model_config_service import get_models
-from src.backend.services.model_transport import headers
+from src.backend.services.model_transport import headers, prepare_payload, normalize_response
 from src.backend.services.llm_usage import token_usage
 
 # Prompt système RAG strict : le modèle ne doit répondre qu'à partir du
@@ -88,7 +88,7 @@ def _build_client_kwargs() -> dict:
     Construit les kwargs pour httpx.AsyncClient, en ajoutant le proxy
     et la config SSL si nécessaire.
     """
-    kwargs = {"timeout": 60.0, "verify": SSL_VERIFY}
+    kwargs = {"timeout": 100.0, "verify": SSL_VERIFY}
     if PROXY_URL:
         kwargs["proxy"] = PROXY_URL
     return kwargs
@@ -127,8 +127,8 @@ async def call_openrouter(history: list[dict], model: str | None = None, context
     request_headers = headers(provider)
 
     try:
-        async with httpx.AsyncClient(**(_build_client_kwargs() if provider == "openrouter" else {"timeout": 60.0, "trust_env": False})) as client:
-            response = await client.post(cfg["api_url"], json=payload, headers=request_headers)
+        async with httpx.AsyncClient(**(_build_client_kwargs() if provider == "openrouter" else {"timeout": 100.0, "trust_env": False})) as client:
+            response = await client.post(cfg["api_url"], json=prepare_payload(cfg["api_url"], provider, payload), headers=request_headers)
     except httpx.ProxyError as e:
         raise RuntimeError(f"Erreur de connexion au proxy : {e}") from e
     except httpx.ConnectError as e:
@@ -140,7 +140,7 @@ async def call_openrouter(history: list[dict], model: str | None = None, context
         )
 
     try:
-        data = response.json()
+        data = normalize_response(cfg["api_url"], provider, response.json())
     except ValueError as exc:
         raise RuntimeError("Le fournisseur IA a renvoyé une réponse JSON invalide.") from exc
 

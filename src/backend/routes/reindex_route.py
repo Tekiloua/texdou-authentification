@@ -93,9 +93,7 @@ def _lexical_fingerprint(db) -> str:
 
 
 async def _run_job(job_id: int):
-    """Reconstruction depuis PostgreSQL (contenu Lexical), jamais depuis les PDF ni les chunks hérités."""
-    from src.backend.models.texte import Texte
-    from src.backend.routes.rag_route import _chunk_with_llm, _html_to_plain_text
+    """Reconstruction autonome des chunks existants."""
     client = chroma_client()
     try:
         with SessionLocal() as db:
@@ -107,11 +105,6 @@ async def _run_job(job_id: int):
                 job.target_url != get_model_url("embedding") or
                 job.target_provider != get_provider("embedding")):
                 raise RuntimeError("Configuration embeddings modifiée pendant le lancement")
-            snapshot_hash = _lexical_fingerprint(db)
-            sql_rows = db.query(Texte.id, Texte.contenu_html).order_by(Texte.id).all()
-            texts = [(row.id, row.contenu_html) for row in sql_rows]
-            job.total = len(texts)
-            db.commit()
             target_name = job.target_collection
 
         try:
@@ -122,32 +115,21 @@ async def _run_job(job_id: int):
             source_collection = None
         initial_source_hash = _fingerprint(source_collection) if source_collection is not None else None
         target = client.create_collection(name=target_name)
-        for number, (texte_id, html_content) in enumerate(texts, start=1):
-            previous = (source_collection.get(where={"texte_id": texte_id}, include=["metadatas"])
-                        if source_collection is not None else {})
-            old_metas = [m or {} for m in (previous.get("metadatas") or [])]
-            old_inclus = 0 if old_metas and all(m.get("inclus", 1) == 0 for m in old_metas) else 1
-            plain = _html_to_plain_text(html_content or "")
-            if plain.strip() and plain.strip().lower() != "vide":
-                chunks = await _chunk_with_llm(plain)
-                if not chunks or not all(isinstance(chunk, str) and chunk.strip() for chunk in chunks):
-                    raise RuntimeError(f"Chunking incomplet pour le texte {texte_id}")
-                for offset in range(0, len(chunks), 30):
-                    batch = chunks[offset:offset + 30]
-                    embeddings = await _vectors(batch, job.target_model, job.target_url, job.target_provider)
-                    indexes = range(offset, offset + len(batch))
-                    target.upsert(
-                        ids=[f"texte{texte_id}-lexical-chunk{i + 1}" for i in indexes],
-                        embeddings=embeddings,
-                        documents=batch,
-                        metadatas=[{"texte_id": texte_id, "source": f"texte-{texte_id}",
-                                    "source_type": "lexical", "chunk_index": i + 1, "inclus": old_inclus}
-                                   for i in indexes],
-                    )
+        data = source_collection.get(include=["documents", "metadatas"]) if source_collection is not None else {"ids": [], "documents": [], "metadatas": []}
+        ids = data["ids"]
+        with SessionLocal() as db:
+            db.get(RagReindexJob, job_id).total = len(ids)
+            db.commit()
+        for offset in range(0, len(ids), 30):
+            batch = data["documents"][offset:offset+30]
+            embeddings = await _vectors(batch, job.target_model, job.target_url, job.target_provider)
+            target.upsert(ids=ids[offset:offset+30], documents=batch, embeddings=embeddings,
+                          metadatas=data["metadatas"][offset:offset+30])
             with SessionLocal() as db:
-                active_job = db.get(RagReindexJob, job_id)
-                active_job.processed = number
+                db.get(RagReindexJob, job_id).processed = offset + len(batch)
                 db.commit()
+        if target.count() != len(ids):
+            raise RuntimeError("Reconstruction incomplète")
 
         # L'index des textes ne doit jamais déplacer ni reconstruire les articles du Code.
         if source_collection is not None and _fingerprint(source_collection) != initial_source_hash:
@@ -164,8 +146,6 @@ async def _run_job(job_id: int):
             if (config.model_id != job.target_model or config.api_url != job.target_url or
                 config.provider != job.target_provider):
                 raise RuntimeError("Modèle d'embeddings modifié pendant la reconstruction")
-            if _lexical_fingerprint(db) != snapshot_hash:
-                raise RuntimeError("Contenu Lexical modifié pendant la reconstruction : basculement annulé")
             if source_collection is not None and _fingerprint(source_collection) != initial_source_hash:
                 raise RuntimeError("Collection vectorielle active modifiée pendant la reconstruction")
             row.collection_name = target_name

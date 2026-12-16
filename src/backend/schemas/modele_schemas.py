@@ -53,8 +53,8 @@ class ModeleUpdate(BaseModel):
             if parsed.scheme == "http" and not local:
                 raise ValueError("Ollama distant public nécessite HTTPS")
         path = parsed.path.rstrip("/")
-        if not (path.endswith("/chat/completions") or path.endswith("/embeddings")):
-            raise ValueError("Utilisez une URL compatible OpenAI /v1/chat/completions ou /v1/embeddings")
+        if not (path.endswith("/chat/completions") or path.endswith("/embeddings") or (provider == "ollama" and path.endswith(("/api/chat", "/api/embed")))):
+            raise ValueError("Endpoint IA incompatible avec le fournisseur")
 
     @model_validator(mode="after")
     def check_provider_endpoint(self):
@@ -78,3 +78,16 @@ class RagIndexStatus(BaseModel):
     needs_reindex: bool
     total_chunks: int
     latest_job: dict | None = None
+
+
+def validate_usage_endpoint(usage: str, payload: ModeleUpdate) -> None:
+    path = urlsplit(payload.api_url).path.rstrip("/")
+    endpoints = ("/embeddings",) if usage == "embedding" else ("/chat/completions",)
+    if payload.provider == "ollama":
+        endpoints += ("/api/embed",) if usage == "embedding" else ("/api/chat",)
+    if not path.endswith(endpoints):
+        raise ValueError(f"L'usage {usage} nécessite un endpoint parmi {', '.join(endpoints)}")
+
+
+class ModeleTest(ModeleUpdate):
+    usage: Usage

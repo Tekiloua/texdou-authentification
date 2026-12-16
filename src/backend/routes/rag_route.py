@@ -203,8 +203,8 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
 
-from src.backend.services.model_config_service import get_model, get_model_url, get_active_index, get_active_index_url, get_active_index_provider
-from src.backend.services.model_transport import request_usage, post_compatible, vectors
+from src.backend.services.model_config_service import get_model
+from src.backend.services.model_transport import request_usage, vectors
 from src.backend.rag.collection_proxy import ActiveCollectionProxy
 # Modèle dédié au chunking, indépendant du VLM. Qwen est un modèle
 # "thinking" : il peut consommer tout son budget de tokens en raisonnement
@@ -567,8 +567,7 @@ def _fallback_chunk_by_paragraphs(text: str, target_size: int = 600) -> list[str
 async def _embed_texts(texts: list[str]) -> list[list[float]]:
     if not texts:
         return []
-    data = await post_compatible(get_active_index_url(), get_active_index_provider(),
-        {"model": get_active_index()[1], "input": texts}, timeout=120)
+    data = await request_usage("embedding", {"input": texts}, timeout=120)
     return vectors(data, len(texts))
 
 
@@ -1244,11 +1243,9 @@ def textes_inclusion_status(ids: str):
         raise HTTPException(status_code=422, detail="Identifiants invalides") from exc
     if len(texte_ids) > 1000:
         raise HTTPException(status_code=422, detail="Trop de textes demandés")
-    output = {}
-    for texte_id in texte_ids:
-        data = _collection.get(where={"texte_id": texte_id}, include=["metadatas"])
-        metas = [m or {} for m in (data.get("metadatas") or []) if (m or {}).get("source_type") == "lexical"]
-        output[str(texte_id)] = {"indexed": bool(metas), "inclus": bool(metas) and any(m.get("inclus", 1) == 1 for m in metas)}
+    from src.backend.routes.chroma_route import _current, _rows
+    indexed = {str(m.get("origin_text_id", m.get("texte_id"))) for _, _, m in _rows(_current())}
+    output = {str(i): {"indexed": str(i) in indexed, "inclus": str(i) in indexed} for i in texte_ids}
     return output
 
 

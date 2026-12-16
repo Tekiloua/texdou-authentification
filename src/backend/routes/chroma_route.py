@@ -269,153 +269,155 @@ from src.backend.models.texte import Texte
 from src.backend.rag.active_collection import active_collection, chroma_client
 
 
-@router.get("/textes-indexes", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
-def get_textes_indexes(
-    page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
-    search: str = Query("", max_length=200),
-    indexation: str = Query("tous", pattern="^(tous|indexes|non_indexes)$"),
-    inclusion: str = Query("tous", pattern="^(tous|inclus|exclus)$"),
-    db: Session = Depends(get_db),
-):
-    """Liste paginée des textes SQL, filtrée par l'état réel de ChromaDB.
+import asyncio
+import uuid
+import json
+import re
+from src.backend.models import Document, Texte_Document, Categorie, Statut, Theme, Texte_Theme
+from src.backend.services.model_config_service import get_model, get_provider
+from src.backend.routes.reindex_route import _start_lock
 
-    Le filtrage est réalisé AVANT la pagination pour des compteurs cohérents.
-    Les articles du Code des douanes (sans texte_id) ne sont pas confondus
-    avec les textes Lexical.
-    """
-    query = db.query(Texte)
-    if search.strip():
-        needle = f"%{search.strip()}%"
-        query = query.filter(or_(Texte.titre.ilike(needle), Texte.numero.ilike(needle)))
 
+def _current():
     try:
-        collection = active_collection()
+        return active_collection()
     except Exception as exc:
         if exc.__class__.__name__ != "NotFoundError":
             raise
-        collection = None
-    # Une seule lecture ChromaDB : évite une requête par ligne SQL.
-    data = collection.get(include=["metadatas"]) if collection is not None else {}
-    stats = {}
-    for meta in data.get("metadatas") or []:
-        if not meta or meta.get("source_type") != "lexical":
-            continue
-        try:
-            texte_id = int(meta["texte_id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        entry = stats.setdefault(texte_id, {"chunks": 0, "included": 0})
-        entry["chunks"] += 1
-        if meta.get("inclus", 1) not in (0, "0", False):
-            entry["included"] += 1
-
-    # On récupère les identifiants SQL correspondant à la recherche pour
-    # appliquer les critères vectoriels AVANT offset/limit.
-    matched_ids = [id_ for (id_,) in query.order_by(Texte.id.desc()).with_entities(Texte.id).all()]
-    filtered_ids = []
-    for texte_id in matched_ids:
-        entry = stats.get(texte_id, {"chunks": 0, "included": 0})
-        indexed = entry["chunks"] > 0
-        included = entry["included"] > 0
-        if indexation == "indexes" and not indexed:
-            continue
-        if indexation == "non_indexes" and indexed:
-            continue
-        # Une inclusion RAG n'a de sens que pour des textes indexés.
-        if inclusion == "inclus" and not (indexed and included):
-            continue
-        if inclusion == "exclus" and not (indexed and not included):
-            continue
-        filtered_ids.append(texte_id)
-
-    total = len(filtered_ids)
-    page_ids = filtered_ids[(page - 1) * page_size:page * page_size]
-    if page_ids:
-        by_id = {texte.id: texte for texte in db.query(Texte).filter(Texte.id.in_(page_ids)).all()}
-    else:
-        by_id = {}
-    rows = []
-    for texte_id in page_ids:
-        texte = by_id.get(texte_id)
-        if texte is None:
-            continue
-        entry = stats.get(texte_id, {"chunks": 0, "included": 0})
-        rows.append({
-            "texte_id": texte_id,
-            "titre": texte.titre,
-            "numero": texte.numero,
-            "chunks": entry["chunks"],
-            "indexed": entry["chunks"] > 0,
-            "inclus": entry["included"] > 0,
-        })
-    return {"items": rows, "total": total, "page": page, "page_size": page_size,
-            "total_pages": max(1, math.ceil(total / page_size)), "collection": collection.name if collection is not None else get_active_index()[0],
-            "collection_exists": collection is not None,
-            "sql_total": db.query(Texte).count()}
+        return None
 
 
-@router.get("/textes-indexes/{texte_id}/chunks", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
-def get_texte_index_chunks(texte_id: int, db: Session = Depends(get_db)):
-    if db.get(Texte, texte_id) is None:
-        raise HTTPException(status_code=404, detail="Texte introuvable")
-    try:
-        collection = active_collection()
-    except Exception as exc:
-        if exc.__class__.__name__ != "NotFoundError":
-            raise
+def _group(meta, cid):
+    return str(meta.get("document_id") or (f"texte-{meta['texte_id']}" if meta.get("texte_id") is not None else meta.get("source") or cid))
+
+
+def _rows(collection, include_documents=True):
+    if collection is None:
         return []
-    data = collection.get(where={"texte_id": texte_id}, include=["documents", "metadatas"])
-    rows = []
-    for id_, content, meta in zip(data.get("ids") or [], data.get("documents") or [], data.get("metadatas") or []):
-        meta = meta or {}
-        if meta.get("source_type") != "lexical":
-            continue
-        rows.append({"id": id_, "document": content, "chunk_index": meta.get("chunk_index"),
-                     "metadata": meta})
-    return sorted(rows, key=lambda row: row.get("chunk_index") or 0)
+    data = collection.get(include=["documents", "metadatas"] if include_documents else ["metadatas"])
+    return [(cid, doc, meta or {}) for cid, doc, meta in zip(data["ids"], data.get("documents") or [None] * len(data["ids"]), data["metadatas"])]
+
+
+def delete_origin_copies(ids):
+    collection = _current()
+    if collection is not None:
+        wanted = {str(i) for i in ids}
+        selected = [cid for cid, _, m in _rows(collection) if str(m.get("origin_text_id", m.get("texte_id"))) in wanted]
+        if selected:
+            collection.delete(ids=selected)
+
+
+def _real_title(value, key):
+    title = str(value or "").strip()
+    return title if title and title != key and not re.fullmatch(r"texte[-_ ]?\d+", title, re.IGNORECASE) else None
+
+
+@router.post("/adapter-metadonnees", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
+async def adapter_metadonnees(db: Session = Depends(get_db)):
+    async with _start_lock:
+        collection = _current()
+        count = 0
+        for cid, _, m in _rows(collection):
+            key = _group(m, cid)
+            if m.get("document_id") and _real_title(m.get("titre"), key):
+                continue
+            meta = {**m, "document_id": key, "titre": m.get("titre") or m.get("source") or key}
+            origin = m.get("origin_text_id") or m.get("texte_id")
+            if origin is None:
+                match = re.fullmatch(r"texte[-_ ]?(\d+)", key, re.IGNORECASE)
+                origin = match.group(1) if match else None
+            if origin is not None and str(origin).isdigit():
+                texte = db.get(Texte, int(origin))
+                meta["origin_text_id"] = str(origin)
+                if texte is not None:
+                    meta["titre"] = texte.titre or meta["titre"]
+                    meta["numero"] = texte.numero or ""
+                    files = db.query(Document).join(Texte_Document, Texte_Document.document_id == Document.id).filter(Texte_Document.texte_id == texte.id).all()
+                    meta["pdf_references"] = json.dumps([{"nom": f.nom, "reference": f.chemin_fichier} for f in files], ensure_ascii=False)
+            collection.update(ids=[cid], metadatas=[meta])
+            count += 1
+        return {"updated": count}
+
+
+@router.get("/textes-indexes", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
+def get_textes_indexes(search: str = ""):
+    groups = {}
+    for cid, _, meta in _rows(_current(), include_documents=False):
+        key = _group(meta, cid)
+        row = groups.setdefault(key, {"document_id": key, "titre": "Sans titre", "chunks": 0, "origin_text_id": None})
+        title = _real_title(meta.get("titre"), key) or _real_title(meta.get("source"), key)
+        if title and row["titre"] == "Sans titre":
+            row["titre"] = title
+        origin = meta.get("origin_text_id") or meta.get("texte_id")
+        if origin is None:
+            match = re.fullmatch(r"texte[-_ ]?(\d+)", key, re.IGNORECASE)
+            origin = match.group(1) if match else None
+        if origin is not None and str(origin).isdigit():
+            row["origin_text_id"] = str(int(origin))
+        row["chunks"] += 1
+    return {"items": [r for r in groups.values() if search.casefold() in r["titre"].casefold()]}
+
+
+@router.get("/textes-indexes/{document_id}/chunks", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
+def get_texte_index_chunks(document_id: str):
+    collection = _current()
+    ids = [cid for cid, _, m in _rows(collection, include_documents=False) if _group(m, cid) == document_id]
+    if not ids:
+        return []
+    data = collection.get(ids=ids, include=["documents", "metadatas"])
+    return [{"id": cid, "document": doc, "metadata": m or {}} for cid, doc, m in zip(data["ids"], data["documents"], data["metadatas"])]
+
+
+@router.delete("/textes-indexes/{document_id}", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
+async def desindexer(document_id: str):
+    async with _start_lock:
+        collection = _current()
+        ids = [cid for cid, _, m in _rows(collection) if _group(m, cid) == document_id]
+        if not ids:
+            raise HTTPException(404, "Document vectoriel introuvable")
+        collection.delete(ids=ids)
+        return {"deleted": len(ids)}
 
 
 @router.post("/initialiser-textes", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
-def initialiser_collection_textes(db: Session = Depends(get_db)):
-    """Initialisation manuelle vide, uniquement quand aucun texte SQL n'existe."""
-    if db.query(Texte).count() > 0:
-        raise HTTPException(409, "Des textes existent : indexe-les individuellement ou reconstruis l'index.")
+def initialiser_collection_textes():
     collection = chroma_client().get_or_create_collection(name=get_active_index()[0])
     return {"collection": collection.name, "chunks": collection.count()}
 
 
-@router.post("/textes-indexes/{texte_id}/index", dependencies=[Depends(require_permission("page:bdd-vectorielle"))])
+@router.post("/textes-indexes/{texte_id}/index", dependencies=[Depends(require_permission("page:bdd-vectorielle")), Depends(require_permission("page:textes"))])
 async def indexer_texte_individuellement(texte_id: int, db: Session = Depends(get_db)):
-    """Restauration sélective après suppression Chroma, sans les PDF/images.
-    Ne lance jamais l'indexation des autres textes PostgreSQL.
-    """
-    from src.backend.routes.rag_route import sync_texte_vectors, _snapshot_texte_vectors, _restore_texte_vectors
-    texte = db.get(Texte, texte_id)
-    if texte is None:
-        raise HTTPException(404, "Texte introuvable")
-    collection_name = get_active_index()[0]
-    client = chroma_client()
-    created = False
-    try:
-        collection = client.get_collection(name=collection_name)
-    except Exception as exc:
-        if exc.__class__.__name__ != "NotFoundError":
-            raise
-        collection = client.get_or_create_collection(name=collection_name)
-        created = True
-    snapshot = _snapshot_texte_vectors(texte_id)
-    previous = snapshot.get("metadatas") or []
-    inclus = 0 if previous and all((m or {}).get("inclus", 1) == 0 for m in previous) else 1
-    try:
-        result = await sync_texte_vectors(texte_id, texte.contenu_html, [], None,
-                                          replace=True, inclus=inclus)
-        return {"texte_id": texte_id, "chunks_indexed": result.get("chunks_indexed", 0),
-                "collection_recreated": created}
-    except Exception as exc:
+    from src.backend.routes.rag_route import _chunk_with_llm, _html_to_plain_text, _embed_texts_batched
+    async with _start_lock:
+        texte = db.get(Texte, texte_id)
+        if texte is None:
+            raise HTTPException(404, "Texte introuvable")
+        plain = _html_to_plain_text(texte.contenu_html or "")
+        if not plain.strip() or plain.strip().lower() == "vide":
+            raise HTTPException(422, "Contenu vide")
+        collection = chroma_client().get_or_create_collection(name=get_active_index()[0])
+        old = [(cid, m) for cid, _, m in _rows(collection) if str(m.get("origin_text_id", m.get("texte_id"))) == str(texte_id)]
+        key = _group(old[0][1], old[0][0]) if old else str(uuid.uuid4())
+        files = db.query(Document).join(Texte_Document, Texte_Document.document_id == Document.id).filter(Texte_Document.texte_id == texte_id).all()
+        cat = db.get(Categorie, texte.categorie_id)
+        stat = db.get(Statut, texte.statut_id)
+        themes = db.query(Theme.nom).join(Texte_Theme, Texte_Theme.theme_id == Theme.id).filter(Texte_Theme.texte_id == texte_id).all()
+        meta = {"document_id": key, "origin_text_id": str(texte_id), "titre": texte.titre or "Sans titre", "numero": texte.numero or "", "categorie": cat.nom if cat else "", "statut": stat.nom if stat else "", "themes": json.dumps([t[0] for t in themes], ensure_ascii=False), "pdf_references": json.dumps([{"nom": f.nom, "reference": f.chemin_fichier} for f in files], ensure_ascii=False), "source_type": "lexical", "source": texte.titre or key, "embedding_model": get_model("embedding"), "embedding_provider": get_provider("embedding")}
+        chunks = await _chunk_with_llm(plain)
+        if not chunks:
+            raise HTTPException(422, "Aucun chunk")
+        embeddings = await _embed_texts_batched(chunks)
+        ids = [str(uuid.uuid4()) for _ in chunks]
         try:
-            _restore_texte_vectors(texte_id, snapshot)
+            collection.add(ids=ids, documents=chunks, embeddings=embeddings, metadatas=[{**meta, "chunk_index": i+1, "total_chunks": len(chunks)} for i in range(len(chunks))])
         except Exception:
-            import logging
-            logging.getLogger(__name__).exception("Impossible de restaurer les anciens vecteurs")
-        raise HTTPException(502, f"Échec de l'indexation du texte {texte_id}: {exc}") from exc
+            collection.delete(ids=ids)
+            raise
+        if old:
+            collection.delete(ids=[cid for cid, _ in old])
+        return {"document_id": key, "chunks_indexed": len(chunks)}
+
+
+@router.get("/textes-catalogue", dependencies=[Depends(require_permission("page:bdd-vectorielle")), Depends(require_permission("page:textes"))])
+def get_textes_catalogue(db: Session = Depends(get_db)):
+    return [{"id": str(t.id), "titre": t.titre or "Sans titre"} for t in db.query(Texte.id, Texte.titre).order_by(Texte.id).all()]

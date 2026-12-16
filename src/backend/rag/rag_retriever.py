@@ -4,20 +4,17 @@ anciennes de l'index Lexical ne sont jamais interrogées.
 """
 import logging
 from fastapi import HTTPException
-from src.backend.services.model_config_service import get_active_index, get_active_index_url, get_active_index_provider
-from src.backend.services.model_transport import post_compatible, vectors
+from src.backend.services.model_transport import request_usage, vectors
 from src.backend.rag.active_collection import active_collection
 from src.backend.rag.code_collection import code_collection, CODE_COLLECTION_NAME
 
 logger = logging.getLogger(__name__)
-CANDIDATES_PER_COLLECTION = 5
-FINAL_TOP_K = 10
+CANDIDATES_PER_COLLECTION = 3
+FINAL_TOP_K = 6
 
 
 async def _embed_query(query: str) -> list[float]:
-    response = await post_compatible(
-        get_active_index_url(), get_active_index_provider(),
-        {"model": get_active_index()[1], "input": [query]}, timeout=60)
+    response = await request_usage("embedding", {"input": [query]}, timeout=60)
     return vectors(response, 1)[0]
 
 
@@ -26,14 +23,14 @@ def _retrieve_collection(collection, embedding, name: str, *, lexical_only: bool
         return []
     result = collection.query(query_embeddings=[embedding],
                               n_results=min(CANDIDATES_PER_COLLECTION, collection.count()),
-                              where={"$and": [{"inclus": 1}, {"source_type": "lexical"}]} if lexical_only else {"inclus": 1},
+                              **({} if lexical_only else {"where": {"inclus": 1}}),
                               include=["documents", "metadatas", "distances"])
     hits = []
     for rank, (cid, doc, meta, distance) in enumerate(zip(
         result["ids"][0], result["documents"][0],
         result["metadatas"][0], result["distances"][0]), 1):
         meta = meta or {}
-        hits.append({"id": cid, "text": doc, "source": meta.get("citation") or meta.get("source", "inconnu"),
+        hits.append({"id": cid, "text": doc, "source": meta.get("citation") or meta.get("titre") or meta.get("source", "inconnu"),
                      "collection": name, "rank": rank, "distance": distance})
     return hits
 

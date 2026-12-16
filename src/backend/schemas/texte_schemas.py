@@ -61,6 +61,7 @@ class TexteUpdate(BaseModel):
 
 class DeleteTextesPayload(BaseModel):
     ids: List[int]
+    delete_vector_copy: bool = False
 
 
 class TexteResponse(BaseModel):

@@ -6,7 +6,7 @@ from src.backend.auth.permissions import require_permission
 from src.backend.db.database import get_db
 from src.backend.models.modele import Modele
 from src.backend.models.user import User
-from src.backend.schemas.modele_schemas import ModeleResponse, ModeleBatchUpdate, ModeleUpdate, Usage
+from src.backend.schemas.modele_schemas import ModeleResponse, ModeleBatchUpdate, ModeleUpdate, Usage, ModeleTest, validate_usage_endpoint
 from src.backend.services.model_config_service import invalidate_models
 
 router = APIRouter(prefix="/modeles", tags=["modeles"])
@@ -29,12 +29,12 @@ def _apply_batch(changes, confirmed, db, user):
             payload.validate_provider_url(payload.provider, payload.api_url)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        path = urlsplit(payload.api_url).path.rstrip("/")
-        expected_endpoint = "/embeddings" if usage == "embedding" else "/chat/completions"
-        if not path.endswith(expected_endpoint):
-            raise HTTPException(422, f"L'usage {usage} nécessite un endpoint {expected_endpoint}")
+        try:
+            validate_usage_endpoint(usage, payload)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         if usage == "embedding" and (row.model_id != model_id or row.api_url != payload.api_url or row.provider != payload.provider) and not confirmed:
-            raise HTTPException(409, "Confirmez le changement d'embeddings (modèle ou URL). Réindexation manuelle.")
+            raise HTTPException(409, "Confirmez le changement immédiat d'embeddings (modèle, fournisseur ou URL). Les vecteurs existants restent inchangés ; réindexation manuelle recommandée.")
         if (row.model_id, row.api_url, row.provider) != (model_id, payload.api_url, payload.provider):
             row.model_id = model_id
             row.api_url = payload.api_url
@@ -64,3 +64,51 @@ def update_modele(usage: Usage, payload: ModeleUpdate, db: Session = Depends(get
     except Exception:
         db.rollback()
         raise
+
+
+@router.post("/test")
+async def test_modele(payload: ModeleTest, _: User = Depends(require_permission("modeles:update"))):
+    import time
+    import json
+    import base64
+    import struct
+    import zlib
+    import httpx
+    from src.backend.services.model_transport import post_compatible, vectors
+    try:
+        validate_usage_endpoint(payload.usage, payload)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    started = time.monotonic()
+    request = {"model": payload.model_id}
+    if payload.usage == "embedding":
+        request["input"] = ["Test TEXDOU"]
+    else:
+        content = "Réponds OK."
+        if payload.usage == "chunking":
+            content = 'Réponds uniquement avec ce JSON : {"ok": true}'
+        if payload.usage == "vision":
+            def chunk(kind, data):
+                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+            png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress((b"\x00" + b"\xff\x00\x00" * 32) * 32)) + chunk(b"IEND", b"")
+            content = [{"type": "text", "text": "Quelle est la couleur de cette image ?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}]
+        request["messages"] = [{"role": "user", "content": content}]
+    try:
+        data = await post_compatible(payload.api_url, payload.provider, request, timeout=20)
+        dimensions = None
+        if payload.usage == "embedding":
+            dimensions = len(vectors(data, 1)[0])
+        else:
+            answer = data["choices"][0]["message"]["content"]
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError("Réponse vide")
+            if payload.usage == "chunking":
+                if json.loads(answer.strip()).get("ok") is not True:
+                    raise ValueError("JSON inattendu")
+        return {"ok": True, "dimensions": dimensions, "elapsed_ms": round((time.monotonic()-started)*1000)}
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f"Fournisseur IA : HTTP {exc.response.status_code}") from exc
+    except httpx.TransportError as exc:
+        raise HTTPException(502, "Connexion au fournisseur IA impossible ou délai dépassé") from exc
+    except Exception as exc:
+        raise HTTPException(502, "Réponse IA invalide ou configuration indisponible") from exc
