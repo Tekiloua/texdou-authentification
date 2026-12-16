@@ -106,6 +106,7 @@ async def _run_job(job_id: int):
                 job.target_provider != get_provider("embedding")):
                 raise RuntimeError("Configuration embeddings modifiée pendant le lancement")
             target_name = job.target_collection
+            target_model, target_url, target_provider = job.target_model, job.target_url, job.target_provider
 
         try:
             source_collection = client.get_collection(name=source_name)
@@ -122,7 +123,7 @@ async def _run_job(job_id: int):
             db.commit()
         for offset in range(0, len(ids), 30):
             batch = data["documents"][offset:offset+30]
-            embeddings = await _vectors(batch, job.target_model, job.target_url, job.target_provider)
+            embeddings = await _vectors(batch, target_model, target_url, target_provider)
             target.upsert(ids=ids[offset:offset+30], documents=batch, embeddings=embeddings,
                           metadatas=data["metadatas"][offset:offset+30])
             with SessionLocal() as db:

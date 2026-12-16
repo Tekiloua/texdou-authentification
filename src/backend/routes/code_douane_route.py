@@ -504,6 +504,7 @@ async def index_article_now(
     d'embedding/Chroma est renvoyée au client (502)."""
     article = _load_article_or_404(db, article_id)
     chunk_text_len = len(article.contenu or "")
+    db.close()
 
     try:
         await index_articles([article_id], force=True)

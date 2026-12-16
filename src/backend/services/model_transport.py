@@ -10,6 +10,24 @@ import httpx
 from src.backend.services.model_config_service import get_models
 
 
+_clients: dict[tuple, httpx.AsyncClient] = {}
+
+
+def shared_http_client(**kwargs) -> httpx.AsyncClient:
+    key = tuple(sorted(kwargs.items()))
+    client = _clients.get(key)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(**kwargs)
+        _clients[key] = client
+    return client
+
+
+async def close_http_clients() -> None:
+    clients = list(_clients.values())
+    _clients.clear()
+    await asyncio.gather(*(client.aclose() for client in clients))
+
+
 def headers(provider: str) -> dict[str, str]:
     result = {"Content-Type": "application/json"}
     if provider == "openrouter":
@@ -84,19 +102,19 @@ def normalize_response(url: str, provider: str, data: dict) -> dict:
 
 async def post_compatible(url: str, provider: str, payload: dict, timeout: float = 120.0) -> dict:
     """Relance les erreurs temporaires (pas les erreurs de modèle ou validation)."""
-    async with httpx.AsyncClient(timeout=timeout, trust_env=(provider != "ollama")) as client:
-        for attempt in range(4):
-            try:
-                response = await client.post(url, json=prepare_payload(url, provider, payload), headers=headers(provider))
-                if response.status_code in (429, 500, 502, 503, 504) and attempt < 3:
-                    await asyncio.sleep(2 ** attempt)
-                    continue
-                response.raise_for_status()
-                return normalize_response(url, provider, response.json())
-            except (httpx.TransportError, httpx.TimeoutException):
-                if attempt == 3:
-                    raise
+    client = shared_http_client(trust_env=(provider != "ollama"))
+    for attempt in range(4):
+        try:
+            response = await client.post(url, json=prepare_payload(url, provider, payload), headers=headers(provider), timeout=timeout)
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < 3:
                 await asyncio.sleep(2 ** attempt)
+                continue
+            response.raise_for_status()
+            return normalize_response(url, provider, response.json())
+        except (httpx.TransportError, httpx.TimeoutException):
+            if attempt == 3:
+                raise
+            await asyncio.sleep(2 ** attempt)
     raise RuntimeError("Échec après plusieurs tentatives du fournisseur IA")
 
 

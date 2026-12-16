@@ -123,6 +123,11 @@ async def send_message(
         for msg in historique
     ]
 
+    # Instantanés indépendants de la session ORM avant l'attente IA.
+    user_snapshot = MessageResponse.model_validate(user_msg)
+    user_id, numero = current_user.id, current_user.numero
+    db.close()
+
     # 3 — Récupérer le contexte pertinent depuis ChromaDB, sur l'ensemble de
     # la base documentaire indexée (plus de filtre par "base de
     # connaissance" sélectionnée côté frontend). Si rien n'est trouvé (base
@@ -132,31 +137,31 @@ async def send_message(
     try:
         context = await build_context_block(payload.contenu)
     except HTTPException:
-        _discard_failed_user_message(db, user_msg.id)
+        _discard_failed_user_message(db, user_snapshot.id)
         raise
     except Exception as e:
-        _discard_failed_user_message(db, user_msg.id)
+        _discard_failed_user_message(db, user_snapshot.id)
         raise HTTPException(status_code=503, detail=f"Recherche RAG indisponible : {e}") from e
 
     # 4 — Appel OpenRouter (async), contraint au contexte récupéré
     try:
         resultat_llm = await call_openrouter(history_payload, context=context, model_cfg=cfg)
-        record_usage(current_user.id, current_user.numero, state["generation"], resultat_llm, "generation")
+        record_usage(user_id, numero, state["generation"], resultat_llm, "generation")
     except QuotaAccountingError as e:
-        _discard_failed_user_message(db, user_msg.id)
+        _discard_failed_user_message(db, user_snapshot.id)
         raise HTTPException(status_code=503, detail=str(e)) from e
     except RuntimeError as e:
-        _discard_failed_user_message(db, user_msg.id)
+        _discard_failed_user_message(db, user_snapshot.id)
         logger.warning("Échec de génération IA : %s", e)
         raise HTTPException(status_code=502, detail=str(e)) from e
     except Exception as e:
-        _discard_failed_user_message(db, user_msg.id)
+        _discard_failed_user_message(db, user_snapshot.id)
         logger.exception("Erreur inattendue pendant la génération IA")
         raise HTTPException(status_code=502, detail="La génération IA a échoué.") from e
 
     reponse_texte = resultat_llm.get("content")
     if not isinstance(reponse_texte, str) or not reponse_texte.strip():
-        _discard_failed_user_message(db, user_msg.id)
+        _discard_failed_user_message(db, user_snapshot.id)
         raise HTTPException(status_code=502, detail="Le modèle IA n'a pas renvoyé de réponse valide.")
 
     # 5 — Sauvegarder la réponse de l'assistant
@@ -170,12 +175,12 @@ async def send_message(
         db.commit()
         db.refresh(assistant_msg)
     except Exception as e:
-        _discard_failed_user_message(db, user_msg.id)
+        _discard_failed_user_message(db, user_snapshot.id)
         logger.exception("Impossible d'enregistrer la réponse du chatbot")
         raise HTTPException(status_code=503, detail="Impossible d'enregistrer la réponse du chatbot.") from e
 
     return ChatResponse(
-        user_message=user_msg,
+        user_message=user_snapshot,
         assistant_message=assistant_msg,
     )
 

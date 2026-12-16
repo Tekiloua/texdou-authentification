@@ -126,9 +126,10 @@ async def call_openrouter(history: list[dict], model: str | None = None, context
 
     request_headers = headers(provider)
 
+    from src.backend.services.model_transport import shared_http_client
     try:
-        async with httpx.AsyncClient(**(_build_client_kwargs() if provider == "openrouter" else {"timeout": 100.0, "trust_env": False})) as client:
-            response = await client.post(cfg["api_url"], json=prepare_payload(cfg["api_url"], provider, payload), headers=request_headers)
+        client = shared_http_client(**(_build_client_kwargs() if provider == "openrouter" else {"timeout": 100.0, "trust_env": False}))
+        response = await client.post(cfg["api_url"], json=prepare_payload(cfg["api_url"], provider, payload), headers=request_headers)
     except httpx.ProxyError as e:
         raise RuntimeError(f"Erreur de connexion au proxy : {e}") from e
     except httpx.ConnectError as e:

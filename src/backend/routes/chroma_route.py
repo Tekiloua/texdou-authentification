@@ -403,6 +403,8 @@ async def indexer_texte_individuellement(texte_id: int, db: Session = Depends(ge
         stat = db.get(Statut, texte.statut_id)
         themes = db.query(Theme.nom).join(Texte_Theme, Texte_Theme.theme_id == Theme.id).filter(Texte_Theme.texte_id == texte_id).all()
         meta = {"document_id": key, "origin_text_id": str(texte_id), "titre": texte.titre or "Sans titre", "numero": texte.numero or "", "categorie": cat.nom if cat else "", "statut": stat.nom if stat else "", "themes": json.dumps([t[0] for t in themes], ensure_ascii=False), "pdf_references": json.dumps([{"nom": f.nom, "reference": f.chemin_fichier} for f in files], ensure_ascii=False), "source_type": "lexical", "source": texte.titre or key, "embedding_model": get_model("embedding"), "embedding_provider": get_provider("embedding")}
+        # Toutes les métadonnées sont déjà matérialisées.
+        db.close()
         chunks = await _chunk_with_llm(plain)
         if not chunks:
             raise HTTPException(422, "Aucun chunk")

@@ -90,3 +90,9 @@ def recover_interrupted_reindex_jobs():
             job.error = "Processus interrompu ; relancez manuellement la réindexation."
             job.finished_at = datetime.now(timezone.utc)
         db.commit()
+
+
+@app.on_event("shutdown")
+async def close_shared_http_clients():
+    from src.backend.services.model_transport import close_http_clients
+    await close_http_clients()
