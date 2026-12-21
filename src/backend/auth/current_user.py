@@ -28,6 +28,9 @@ def get_current_user(
     if user is None:
         _log_unauthorized(request, "unknown_user")
         raise HTTPException(status_code=401, detail="Utilisateur introuvable")
+    if not user.is_active:
+        _log_unauthorized(request, "inactive_user")
+        raise HTTPException(status_code=401, detail="Compte désactivé")
     return user
 
 

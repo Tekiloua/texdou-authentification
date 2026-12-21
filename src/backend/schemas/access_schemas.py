@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 Role = Literal["normal", "admin", "expert"]
 
 # "page:users", "settings:prompt", ...
-CLE_PATTERN = r"^(page|settings|modeles|rag):[a-z0-9_-]+$"
+CLE_PATTERN = r"^(page|settings|modeles|rag|action|api):[a-z0-9_-]+$"
 
 
 class AccessItemUpdate(BaseModel):

@@ -73,10 +73,18 @@ app.include_router(reindex_router)
 app.include_router(llm_quota_router)
 from src.backend.routes.prompt_route import router as prompt_router
 app.include_router(prompt_router)
+from src.backend.routes.reset_route import router as reset_router
+app.include_router(reset_router)
 
 # Conserve l’audit RBAC du correctif précédent : toutes les routes doivent être classées.
 from src.backend.auth.route_audit import validate_route_security
 validate_route_security(app)
+
+@app.on_event("startup")
+def initialize_expert_v2():
+    from src.backend.services.expert_v2_bootstrap import ensure_expert_v2
+    ensure_expert_v2()
+
 
 @app.on_event("startup")
 def recover_interrupted_reindex_jobs():

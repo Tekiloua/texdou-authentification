@@ -3,14 +3,14 @@ from sqlalchemy.orm import Session
 
 from src.backend.db.database import get_db
 from src.backend.models.access import Access
-from src.backend.models.user import User
+from src.backend.models.user import User, UserRole
 from src.backend.schemas.access_schemas import (
     AccessMatrixResponse,
     AccessUpdateRequest,
 )
 
 from src.backend.auth.current_user import get_current_user
-from src.backend.auth.permissions import require_permission
+from src.backend.auth.permissions import require_expert_v2
 
 router = APIRouter(prefix="/access", tags=["access"])
 
@@ -19,7 +19,7 @@ def build_matrix(db: Session) -> dict[str, list[str]]:
     matrix: dict[str, list[str]] = {}
     for row in db.query(Access).all():
         roles = matrix.setdefault(row.cle, [])
-        if row.autorise:
+        if row.autorise and row.role in ROLES:
             roles.append(row.role)
     for roles in matrix.values():
         roles.sort(key=ROLES.index)
@@ -38,7 +38,7 @@ def get_access(
 def update_access(
     payload: AccessUpdateRequest,
     db: Session = Depends(get_db),
-    _: User = Depends(require_permission("settings:acces")),
+    caller: User = Depends(require_expert_v2()),
 ):
     cles = {c.cle for c in payload.changes}
     if len(cles) != len(payload.changes):

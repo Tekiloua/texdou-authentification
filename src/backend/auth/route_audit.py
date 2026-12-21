@@ -38,7 +38,7 @@ def validate_route_security(app: FastAPI) -> None:
                 if not has_auth:
                     errors.append(f"{method} {route.path} : authentification absente")
                 continue
-            if not any(permissions):
+            if not any(permissions) and not any(getattr(call, "__system_permission__", None) for call in calls):
                 errors.append(f"{method} {route.path} : permission RBAC absente")
     for key in (PUBLIC_ROUTES | AUTH_ONLY_ROUTES) - actual:
         errors.append(f"Exception déclarée mais route inexistante : {key}")

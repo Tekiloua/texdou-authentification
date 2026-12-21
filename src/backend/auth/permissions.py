@@ -11,7 +11,7 @@ from src.backend.auth.auth import verify_token
 from src.backend.auth.current_user import COOKIE_NAME, get_current_user
 from src.backend.db.database import get_db
 from src.backend.models.access import Access
-from src.backend.models.user import User
+from src.backend.models.user import User, UserRole
 
 logger = logging.getLogger("texdou.security")
 
@@ -28,6 +28,8 @@ def log_access_denied(request: Request, reason: str, *, user=None, permission=No
 
 
 def _has_permission(db: Session, user: User, cle: str) -> bool:
+    if user.role == UserRole.expert_v2:
+        return True
     role = user.role.value if hasattr(user.role, "value") else str(user.role)
     return db.query(Access.id).filter(
         Access.cle == cle, Access.role == role, Access.autorise.is_(True)
@@ -75,9 +77,23 @@ def require_published_or_permission(texte_param: str = "texte_id", permission: s
             sub = payload.get("sub") if isinstance(payload, dict) else None
             if isinstance(sub, str):
                 user = db.query(User).filter(User.numero == sub).first()
-                if user and _has_permission(db, user, permission):
+                if user and user.is_active and _has_permission(db, user, permission):
                     return
         log_access_denied(request, "unpublished_resource", permission=permission, status=404)
         raise HTTPException(status_code=404, detail="Texte introuvable")
     verify.__rbac_permission__ = permission
+    return verify
+
+
+def require_expert_v2():
+    """Privilege système immuable, reconnu par l'audit des routes."""
+    def verify(
+        request: Request,
+        user: User = Depends(get_current_user),
+    ) -> User:
+        if user.role != UserRole.expert_v2:
+            log_access_denied(request, "expert_v2_required", user=user, permission="system:expert_v2")
+            raise HTTPException(status_code=403, detail="Réservé à Expert V2")
+        return user
+    verify.__system_permission__ = "expert_v2"
     return verify

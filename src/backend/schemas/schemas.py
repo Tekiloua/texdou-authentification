@@ -7,6 +7,7 @@ class UserRole(str, Enum):
     normal = "normal"
     expert = "expert"
     admin  = "admin"
+    expert_v2 = "expert_v2"
 
 
 class UserCreate(BaseModel):
@@ -28,6 +29,7 @@ class UserResponse(BaseModel):
     username: Optional[str]   # nullable=True dans le modèle SQLAlchemy
     numero:   str             # stocké en String dans la BDD
     role:     UserRole
+    is_active: bool = True
 
 
 # Création d'un utilisateur depuis le backoffice (par un admin) : contrairement
@@ -48,6 +50,7 @@ class UserUpdate(BaseModel):
     numero:   Optional[int] = Field(None, ge=100_000, lt=1_000_000)
     password: Optional[str] = None
     role:     Optional[UserRole] = None
+    is_active: Optional[bool] = None
 
 
 class DeleteUsersPayload(BaseModel):

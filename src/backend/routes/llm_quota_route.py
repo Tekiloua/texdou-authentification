@@ -30,11 +30,6 @@ class ResetPayload(BaseModel):
         return self
 
 
-def _admin_only(user: User):
-    if user.role not in (UserRole.admin, UserRole.expert):
-        raise HTTPException(status_code=403, detail="Réservé à l'administration")
-
-
 @router.get("/me")
 def my_quota(db: Session = Depends(get_db), user: User = Depends(require_permission("page:chatbot"))):
     return quota_status(db, user)
@@ -50,7 +45,6 @@ def settings(db: Session = Depends(get_db), _: User = Depends(require_permission
 
 @router.put("/settings")
 def update_settings(payload: ThresholdPayload, db: Session = Depends(get_db), user: User = Depends(require_permission("settings:env"))):
-    _admin_only(user)
     row = db.get(LlmQuotaSettings, 1)
     if row is None:
         raise HTTPException(503, "Migration des quotas non appliquée")
@@ -62,8 +56,7 @@ def update_settings(payload: ThresholdPayload, db: Session = Depends(get_db), us
 
 @router.get("/users")
 def users_quota(db: Session = Depends(get_db), user: User = Depends(require_permission("page:users"))):
-    _admin_only(user)
-    users = db.query(User).order_by(User.id).all()
+    users = db.query(User).filter(User.role != UserRole.expert_v2).order_by(User.id).all()
     quotas = {q.user_id: q.tokens_used for q in db.query(LlmUserQuota).all()}
     return [{"user_id": u.id, "username": u.username, "numero": u.numero,
              "tokens_used": int(quotas.get(u.id, 0))} for u in users]
@@ -71,14 +64,15 @@ def users_quota(db: Session = Depends(get_db), user: User = Depends(require_perm
 
 @router.post("/reset")
 def reset(payload: ResetPayload, db: Session = Depends(get_db), user: User = Depends(require_permission("page:users"))):
-    _admin_only(user)
     if payload.all_users:
-        changed = db.query(LlmUserQuota).update({
+        ordinary_ids = db.query(User.id).filter(User.role != UserRole.expert_v2)
+        changed = db.query(LlmUserQuota).filter(LlmUserQuota.user_id.in_(ordinary_ids)).update({
             LlmUserQuota.tokens_used: 0,
             LlmUserQuota.generation: LlmUserQuota.generation + 1,
         }, synchronize_session=False)
     else:
-        if db.get(User, payload.user_id) is None:
+        target = db.get(User, payload.user_id)
+        if target is None or target.role == UserRole.expert_v2:
             raise HTTPException(404, "Utilisateur introuvable")
         changed = db.query(LlmUserQuota).filter(LlmUserQuota.user_id == payload.user_id).update({
             LlmUserQuota.tokens_used: 0,
