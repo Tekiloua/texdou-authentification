@@ -26,3 +26,38 @@ python -m PyInstaller --noconfirm --clean --onedir --name backend `
   --hidden-import=psycopg2 \
   --hidden-import=cryptography \
   run.py
+
+
+
+WINDOWS :
+
+python -m PyInstaller --noconfirm --clean --onedir --console --name backend `
+  --paths . `
+  --collect-all chromadb `
+  --collect-all pymupdf `
+  --collect-all onnxruntime `
+  --collect-submodules uvicorn `
+  --collect-submodules passlib `
+  --collect-submodules sqlalchemy.dialects `
+  --hidden-import=run `
+  --hidden-import=src.backend.config `
+  --hidden-import=psycopg2 `
+  --hidden-import=cryptography `
+  backend_launcher.py
+
+LINUX :
+
+
+python3 -m PyInstaller --noconfirm --clean --onedir --console --name backend \
+  --paths . \
+  --collect-all chromadb \
+  --collect-all pymupdf \
+  --collect-all onnxruntime \
+  --collect-submodules uvicorn \
+  --collect-submodules passlib \
+  --collect-submodules sqlalchemy.dialects \
+  --hidden-import=run \
+  --hidden-import=src.backend.config \
+  --hidden-import=psycopg2 \
+  --hidden-import=cryptography \
+  backend_launcher.py
