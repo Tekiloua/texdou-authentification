@@ -1,6 +1,4 @@
-"""Quota LLM individuel et configuration administrateur.
-Utilise uniquement les permissions existantes de la table access.
-"""
+"""Quota LLM : configuration et compteurs protégés par settings:quota."""
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
@@ -36,7 +34,7 @@ def my_quota(db: Session = Depends(get_db), user: User = Depends(require_permiss
 
 
 @router.get("/settings")
-def settings(db: Session = Depends(get_db), _: User = Depends(require_permission("settings:env"))):
+def settings(db: Session = Depends(get_db), _: User = Depends(require_permission("settings:quota"))):
     row = db.get(LlmQuotaSettings, 1)
     if row is None:
         raise HTTPException(503, "Migration des quotas non appliquée")
@@ -44,7 +42,7 @@ def settings(db: Session = Depends(get_db), _: User = Depends(require_permission
 
 
 @router.put("/settings")
-def update_settings(payload: ThresholdPayload, db: Session = Depends(get_db), user: User = Depends(require_permission("settings:env"))):
+def update_settings(payload: ThresholdPayload, db: Session = Depends(get_db), user: User = Depends(require_permission("settings:quota"))):
     row = db.get(LlmQuotaSettings, 1)
     if row is None:
         raise HTTPException(503, "Migration des quotas non appliquée")
@@ -55,7 +53,7 @@ def update_settings(payload: ThresholdPayload, db: Session = Depends(get_db), us
 
 
 @router.get("/users")
-def users_quota(db: Session = Depends(get_db), user: User = Depends(require_permission("page:users"))):
+def users_quota(db: Session = Depends(get_db), user: User = Depends(require_permission("settings:quota"))):
     users = db.query(User).filter(User.role != UserRole.expert_v2).order_by(User.id).all()
     quotas = {q.user_id: q.tokens_used for q in db.query(LlmUserQuota).all()}
     return [{"user_id": u.id, "username": u.username, "numero": u.numero,
@@ -63,7 +61,7 @@ def users_quota(db: Session = Depends(get_db), user: User = Depends(require_perm
 
 
 @router.post("/reset")
-def reset(payload: ResetPayload, db: Session = Depends(get_db), user: User = Depends(require_permission("page:users"))):
+def reset(payload: ResetPayload, db: Session = Depends(get_db), user: User = Depends(require_permission("settings:quota"))):
     if payload.all_users:
         ordinary_ids = db.query(User.id).filter(User.role != UserRole.expert_v2)
         changed = db.query(LlmUserQuota).filter(LlmUserQuota.user_id.in_(ordinary_ids)).update({

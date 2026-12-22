@@ -13,7 +13,7 @@ router = APIRouter(prefix="/modeles", tags=["modeles"])
 
 
 @router.get("", response_model=list[ModeleResponse])
-def list_modeles(db: Session = Depends(get_db), _: User = Depends(require_permission("modeles:read"))):
+def list_modeles(db: Session = Depends(get_db), _: User = Depends(require_permission("settings:env"))):
     return db.query(Modele).order_by(Modele.id).all()
 
 
@@ -47,7 +47,7 @@ def _apply_batch(changes, confirmed, db, user):
 
 
 @router.put("", response_model=list[ModeleResponse])
-def update_all_modeles(payload: ModeleBatchUpdate, db: Session = Depends(get_db), user: User = Depends(require_permission("modeles:update"))):
+def update_all_modeles(payload: ModeleBatchUpdate, db: Session = Depends(get_db), user: User = Depends(require_permission("settings:env"))):
     try:
         return _apply_batch(payload.changes, payload.confirm_embedding, db, user)
     except Exception:
@@ -56,7 +56,7 @@ def update_all_modeles(payload: ModeleBatchUpdate, db: Session = Depends(get_db)
 
 
 @router.put("/{usage}", response_model=ModeleResponse)
-def update_modele(usage: Usage, payload: ModeleUpdate, db: Session = Depends(get_db), user: User = Depends(require_permission("modeles:update"))):
+def update_modele(usage: Usage, payload: ModeleUpdate, db: Session = Depends(get_db), user: User = Depends(require_permission("settings:env"))):
     # Compatibilité avec les anciens clients : une modification individuelle.
     try:
         rows = _apply_batch({usage: payload}, payload.confirm_embedding, db, user)
@@ -67,7 +67,7 @@ def update_modele(usage: Usage, payload: ModeleUpdate, db: Session = Depends(get
 
 
 @router.post("/test")
-async def test_modele(payload: ModeleTest, _: User = Depends(require_permission("modeles:update"))):
+async def test_modele(payload: ModeleTest, _: User = Depends(require_permission("settings:env"))):
     import time
     import json
     import base64
