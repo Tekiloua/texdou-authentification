@@ -1,8 +1,10 @@
-"""Configuration de démarrage TEXDOU : backend.env chiffré et dossiers existants.
+"""Configuration de démarrage TEXDOU.
 
-Les trois chemins sont confirmés à chaque démarrage interactif, avant FastAPI.
-Compatible Python et PyInstaller sous Windows, Linux et macOS.
+L'import du module est sans dialogue ni lecture du fichier chiffré.
+Appeler ``initialize_config()`` AVANT l'import de FastAPI et des modules
+qui importent UPLOAD_DIR / CHROMA_DIR.
 """
+from __future__ import annotations
 
 import argparse
 import base64
@@ -16,9 +18,21 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from dotenv import dotenv_values
 
+ENV_FILE: Path
+UPLOAD_DIR: Path
+CHROMA_DIR: Path
+_initialized = False
+
+
+class StartupCancelled(Exception):
+    """L'utilisateur a fermé la fenêtre de configuration."""
+
+
+class WrongStartupPassword(ValueError):
+    """Le mot de passe ne permet pas le déchiffrement du backend.env."""
+
 
 def _base_directory() -> Path:
-    # Ne jamais placer les données persistantes dans sys._MEIPASS.
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[2]
@@ -26,8 +40,7 @@ def _base_directory() -> Path:
 
 def _default_data_directory() -> Path:
     if sys.platform == "win32":
-        root = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-        return root / "TEXDOU"
+        return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "TEXDOU"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "TEXDOU"
     return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))) / "texdou"
@@ -38,11 +51,25 @@ def _cli_options():
     parser.add_argument("--env-file", dest="env_file")
     parser.add_argument("--upload-dir", dest="upload_dir")
     parser.add_argument("--chroma-dir", dest="chroma_dir")
+    parser.add_argument("--no-gui", action="store_true", help="Configuration en console (environnement sans bureau)")
     return parser.parse_known_args()[0]
 
 
-def _require_absolute_path(value: str, *, kind: str) -> Path:
-    candidate = Path(value.strip().strip('"').strip("'")).expanduser()
+def suggested_paths() -> tuple[str, str, str]:
+    opts = _cli_options()
+    data = _default_data_directory()
+    return (
+        opts.env_file or os.environ.get("ENV_FILE") or str(_base_directory() / "backend.env"),
+        opts.upload_dir or os.environ.get("UPLOAD_DIR") or str(data / "uploads"),
+        opts.chroma_dir or os.environ.get("CHROMA_DIR") or str(data / "chromadb"),
+    )
+
+
+def require_absolute_path(value: str, *, kind: str) -> Path:
+    raw = value.strip().strip('"').strip("'")
+    if not raw:
+        raise ValueError("Un chemin doit être renseigné.")
+    candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
         raise ValueError("Un chemin absolu est obligatoire sur ce système.")
     path = candidate.resolve(strict=False)
@@ -57,88 +84,96 @@ def _require_absolute_path(value: str, *, kind: str) -> Path:
     return path
 
 
-def _ask_path(label: str, suggested: str, *, kind: str, confirm_empty=False) -> Path:
-    while True:
-        print(f"\n{label}")
-        print(f"Proposition : {suggested}")
-        try:
-            entered = input("Chemin absolu (Entrée = proposition) : ").strip()
-        except EOFError as exc:
-            raise RuntimeError("Saisie interactive indisponible : terminal requis.") from exc
-        raw = entered or suggested
-        try:
-            path = _require_absolute_path(raw, kind=kind)
-        except (ValueError, OSError) as exc:
-            print(f"[ERREUR] {exc} Réessayez.", file=sys.stderr)
-            continue
-        if confirm_empty:
-            try:
-                is_empty = not any(path.iterdir())
-            except OSError as exc:
-                print(f"[ERREUR] Dossier inaccessible : {exc}", file=sys.stderr)
-                continue
-            if is_empty:
-                print("[ATTENTION] Le dossier ChromaDB est vide : aucune base existante n'y a été détectée.")
-                try:
-                    answer = input("Utiliser malgré tout ce dossier vide ? [o/N] : ").strip().lower()
-                except EOFError as exc:
-                    raise RuntimeError("Confirmation interactive indisponible.") from exc
-                if answer not in ("o", "oui", "y", "yes"):
-                    print("Veuillez choisir un autre répertoire ChromaDB.")
-                    continue
-        return path
-
-
-def _decrypt_env(path: Path) -> dict[str, str]:
+def decrypt_env(path: Path, password: str) -> dict[str, str]:
     raw = path.read_bytes()
     if len(raw) <= 16:
-        raise RuntimeError("backend.env invalide : contenu chiffré incomplet.")
+        raise ValueError("backend.env invalide : contenu chiffré incomplet.")
     salt, token = raw[:16], raw[16:]
+    key = base64.urlsafe_b64encode(
+        Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(password.encode("utf-8"))
+    )
+    try:
+        content = Fernet(key).decrypt(token).decode("utf-8")
+    except InvalidToken as exc:
+        raise WrongStartupPassword("Mot de passe incorrect. Réessayez.") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError("Le contenu du fichier déchiffré n'est pas du texte UTF-8.") from exc
+    values = dotenv_values(stream=io.StringIO(content))
+    return {k: v for k, v in values.items() if v is not None}
+
+
+def validate_startup(env_file: str, password: str, upload_dir: str, chroma_dir: str):
+    """Valide sans modifier le processus ; retourne (paths, variables, dossier_vide)."""
+    env_path = require_absolute_path(env_file, kind="file")
+    values = decrypt_env(env_path, password)
+    upload_path = require_absolute_path(upload_dir, kind="directory")
+    chroma_path = require_absolute_path(chroma_dir, kind="directory")
+    try:
+        empty = not any(chroma_path.iterdir())
+    except OSError as exc:
+        raise ValueError(f"Dossier ChromaDB inaccessible : {exc}") from exc
+    return env_path, upload_path, chroma_path, values, empty
+
+
+def _ask_path(label: str, suggested: str, *, kind: str) -> str:
     while True:
+        print(f"\n{label}\nProposition : {suggested}")
         try:
-            password = getpass.getpass("Mot de passe de démarrage : ").encode("utf-8")
+            raw = input("Chemin absolu (Entrée = proposition) : ").strip() or suggested
         except EOFError as exc:
-            raise RuntimeError("Impossible de lire le mot de passe depuis ce terminal.") from exc
-        key = base64.urlsafe_b64encode(
-            Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(password)
-        )
+            raise RuntimeError("Terminal interactif requis pour le mode console.") from exc
         try:
-            content = Fernet(key).decrypt(token).decode("utf-8")
-        except InvalidToken:
-            print("[ERREUR] Mot de passe incorrect. Réessayez.", file=sys.stderr)
-            continue
-        values = dotenv_values(stream=io.StringIO(content))
-        return {k: v for k, v in values.items() if v is not None}
+            return str(require_absolute_path(raw, kind=kind))
+        except (ValueError, OSError) as exc:
+            print(f"[ERREUR] {exc}", file=sys.stderr)
 
 
-print("\n" + "=" * 48)
-print(" TEXDOU - CONFIGURATION AU DÉMARRAGE")
-print("=" * 48)
-options = _cli_options()
-DEFAULT_DATA = _default_data_directory()
-DEFAULT_ENV = _base_directory() / "backend.env"
-ENV_FILE = _ask_path(
-    "[1/3] Fichier backend.env chiffré (ENV_FILE)",
-    options.env_file or os.environ.get("ENV_FILE") or str(DEFAULT_ENV),
-    kind="file",
-)
-# Conserver les valeurs d'environnement du processus comme prioritaires sur le fichier chiffré.
-# Les chemins choisis interactivement sont appliqués après chargement.
-decrypted_values = _decrypt_env(ENV_FILE)
-for name, value in decrypted_values.items():
-    os.environ.setdefault(name, value)
-os.environ["ENV_FILE"] = str(ENV_FILE)
+def _console_configuration():
+    proposed_env, proposed_upload, proposed_chroma = suggested_paths()
+    print("\nTEXDOU — CONFIGURATION AU DÉMARRAGE (console)")
+    env = _ask_path("Fichier backend.env chiffré", proposed_env, kind="file")
+    while True:
+        pwd = getpass.getpass("Mot de passe de démarrage : ")
+        try:
+            # Tester le mot de passe sans afficher ni stocker la valeur.
+            decrypted = decrypt_env(Path(env), pwd)
+            break
+        except WrongStartupPassword as exc:
+            print(f"[ERREUR] {exc}", file=sys.stderr)
+    upload = _ask_path("Dossier de téléversements (UPLOAD_DIR)", decrypted.get("UPLOAD_DIR") or proposed_upload, kind="directory")
+    while True:
+        chroma = _ask_path("Base vectorielle (CHROMA_DIR)", decrypted.get("CHROMA_DIR") or proposed_chroma, kind="directory")
+        if not any(Path(chroma).iterdir()):
+            answer = input("ChromaDB est vide. Continuer ? [o/N] : ").strip().lower()
+            if answer not in {"o", "oui", "y", "yes"}:
+                continue
+        break
+    return env, pwd, upload, chroma
 
-UPLOAD_DIR = _ask_path(
-    "[2/3] Dossier de téléversements (UPLOAD_DIR)",
-    options.upload_dir or os.environ.get("UPLOAD_DIR") or str(DEFAULT_DATA / "uploads"),
-    kind="directory",
-)
-CHROMA_DIR = _ask_path(
-    "[3/3] Base vectorielle (CHROMA_DIR)",
-    options.chroma_dir or os.environ.get("CHROMA_DIR") or str(DEFAULT_DATA / "chromadb"),
-    kind="directory", confirm_empty=True,
-)
-os.environ["UPLOAD_DIR"] = str(UPLOAD_DIR)
-os.environ["CHROMA_DIR"] = str(CHROMA_DIR)
-print("\n[OK] Configuration validée. Démarrage de FastAPI...\n")
+
+def initialize_config(*, use_gui: bool | None = None) -> None:
+    """Ouvre la configuration une seule fois par processus, avant les imports backend."""
+    global ENV_FILE, UPLOAD_DIR, CHROMA_DIR, _initialized
+    if _initialized:
+        return
+    if use_gui is None:
+        use_gui = not _cli_options().no_gui
+    if use_gui:
+        from src.backend.startup_gui import request_startup_configuration
+        result = request_startup_configuration(suggested_paths())
+        if result is None:
+            raise StartupCancelled("Démarrage annulé.")
+    else:
+        result = _console_configuration()
+    env, pwd, upload, chroma = result
+    env_path, upload_path, chroma_path, decrypted, _ = validate_startup(env, pwd, upload, chroma)
+    # Respecter la priorité des variables d'environnement déjà définies,
+    # puis forcer les trois chemins choisis au démarrage.
+    for name, value in decrypted.items():
+        os.environ.setdefault(name, value)
+    os.environ["ENV_FILE"] = str(env_path)
+    os.environ["UPLOAD_DIR"] = str(upload_path)
+    os.environ["CHROMA_DIR"] = str(chroma_path)
+    ENV_FILE, UPLOAD_DIR, CHROMA_DIR = env_path, upload_path, chroma_path
+    _initialized = True
+    print("\n[OK] Configuration validée. Démarrage de FastAPI...\n")

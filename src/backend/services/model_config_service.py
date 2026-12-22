@@ -6,13 +6,14 @@ from sqlalchemy.orm import Session
 from src.backend.db.database import SessionLocal
 from src.backend.models.modele import Modele, RagIndexState
 
-USAGES = ("chat", "embedding", "chunking", "vision", "regression")
+USAGES = ("chat", "embedding", "chunking", "vision", "regression", "vision_regression")
 DEFAULTS = {
     "chat": "deepseek/deepseek-v4-flash",
     "embedding": "perplexity/pplx-embed-v1-4b",
     "chunking": "google/gemini-3.1-flash-lite",
     "vision": "google/gemini-3.1-flash-lite",
     "regression": "google/gemini-3.1-flash-lite",
+    "vision_regression": "google/gemini-3.1-flash-lite",
 }
 _lock = RLock()
 _cache: dict[str, dict[str, str]] | None = None

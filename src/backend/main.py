@@ -30,6 +30,21 @@ from src.backend.routes.llm_quota_route import router as llm_quota_router
  
 app = FastAPI()
 
+@app.middleware("http")
+async def ai_request_context(request, call_next):
+    from src.backend.auth.auth import verify_token
+    from src.backend.auth.current_user import COOKIE_NAME
+    from src.backend.services.ai_quota_service import current_request_user
+    token_value = request.cookies.get(COOKIE_NAME)
+    payload = verify_token(token_value) if token_value else None
+    numero = payload.get("sub") if isinstance(payload, dict) and isinstance(payload.get("sub"), str) else None
+    token = current_request_user.set(numero)
+    try:
+        return await call_next(request)
+    finally:
+        current_request_user.reset(token)
+
+
 # Les tables sont créées par Alembic (alembic upgrade head).
 
 origins = [

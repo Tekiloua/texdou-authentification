@@ -61,3 +61,7 @@ python3 -m PyInstaller --noconfirm --clean --onedir --console --name backend \
   --hidden-import=psycopg2 \
   --hidden-import=cryptography \
   backend_launcher.py
+
+
+
+python -m PyInstaller --noconfirm --clean backend.spec

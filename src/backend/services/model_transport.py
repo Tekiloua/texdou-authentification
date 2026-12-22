@@ -31,7 +31,8 @@ async def close_http_clients() -> None:
 def headers(provider: str) -> dict[str, str]:
     result = {"Content-Type": "application/json"}
     if provider == "openrouter":
-        key = os.getenv("OPENROUTER_API_KEY")
+        from src.backend.services.provider_credentials import openrouter_key
+        key = openrouter_key()
         if not key:
             raise RuntimeError("OPENROUTER_API_KEY manquant")
         result["Authorization"] = f"Bearer {key}"
@@ -118,11 +119,67 @@ async def post_compatible(url: str, provider: str, payload: dict, timeout: float
     raise RuntimeError("Échec après plusieurs tentatives du fournisseur IA")
 
 
+def _estimated_tokens(payload: dict, response: dict) -> int:
+    """Fallback when a provider omits usage metrics; do not count base64 bytes as tokens."""
+    import json
+    messages = payload.get("messages", [])
+    text_size = 0
+    images = 0
+    for message in messages:
+        content = message.get("content", "")
+        if isinstance(content, str):
+            text_size += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if part.get("type") == "text":
+                    text_size += len(part.get("text", ""))
+                if part.get("type") == "image_url":
+                    images += 1
+    try:
+        text_size += len(str(response["choices"][0]["message"].get("content") or ""))
+    except (IndexError, KeyError, TypeError):
+        pass
+    return max(1, text_size // 4 + images * 1000)
+
+
+def _usage_tokens(response: dict, payload: dict) -> int:
+    usage = response.get("usage") or {}
+    amount = int(usage.get("total_tokens") or
+                 (usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)))
+    if amount <= 0:
+        import logging
+        logging.getLogger(__name__).warning("Provider without usage metrics: estimated token count")
+        return _estimated_tokens(payload, response)
+    return amount
+
+
 async def request_usage(usage: str, payload: dict, timeout: float = 120.0) -> dict:
-    cfg = get_models()[usage]
-    return await post_compatible(
+    """Route LLM/VLM through their independent global cycles.
+
+    Chunking retains its own primary config, but switches to LLM fallback
+    once the shared LLM threshold is hit. Embeddings never fall back.
+    """
+    if usage in ("vision", "chunking"):
+        from src.backend.services.ai_quota_service import current_request_user, select_ai_config, add_tokens
+        from src.backend.db.database import SessionLocal
+        from src.backend.models.user import User
+        with SessionLocal() as db:
+            numero = current_request_user.get()
+            user = db.query(User).filter(User.numero == numero).first() if numero else None
+            kind = "vision" if usage == "vision" else "chat"
+            # Garder l’identifiant scalaire avant les commits qui détachent l’objet ORM.
+            user_id = user.id if user is not None else None
+            cfg, state = select_ai_config(db, user, kind)
+            if usage == "chunking" and not state["regressed"]:
+                cfg = get_models()["chunking"]
+    else:
+        cfg = get_models()[usage]
+    response = await post_compatible(
         cfg["api_url"], cfg["provider"], {**payload, "model": cfg["model_id"]}, timeout
     )
+    if usage in ("vision", "chunking"):
+        add_tokens(user_id, state, kind, _usage_tokens(response, payload))
+    return response
 
 
 def vectors(data: dict, expected: int) -> list[list[float]]:

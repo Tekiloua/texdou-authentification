@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from urllib.parse import urlsplit
@@ -55,15 +56,33 @@ def update_all_modeles(payload: ModeleBatchUpdate, db: Session = Depends(get_db)
         raise
 
 
-@router.put("/{usage}", response_model=ModeleResponse)
-def update_modele(usage: Usage, payload: ModeleUpdate, db: Session = Depends(get_db), user: User = Depends(require_permission("settings:env"))):
-    # Compatibilité avec les anciens clients : une modification individuelle.
+@router.get("/active-status")
+def active_model_status(db: Session = Depends(get_db), user: User = Depends(require_permission("settings:env"))):
+    from src.backend.services.ai_quota_service import cycle_status, scope_of
+    scope = scope_of(user)
+    return [{"kind": kind, "regressed": cycle_status(db, scope)["regressed"]}
+            for kind in ("chat", "vision")]
+
+
+class OpenRouterKeyUpdate(BaseModel):
+    api_key: str = Field(min_length=1, max_length=2048)
+
+
+@router.get("/openrouter-key")
+def openrouter_key_status(db: Session = Depends(get_db), _: User = Depends(require_permission("settings:env"))):
+    from src.backend.services.provider_credentials import configured
+    from src.backend.models.modele import ProviderCredential
+    return {"configured": configured(db), "database_stored": db.get(ProviderCredential, "openrouter") is not None}
+
+
+@router.put("/openrouter-key")
+def update_openrouter_key(payload: OpenRouterKeyUpdate, db: Session = Depends(get_db), _: User = Depends(require_permission("settings:env"))):
+    from src.backend.services.provider_credentials import save_openrouter_key
     try:
-        rows = _apply_batch({usage: payload}, payload.confirm_embedding, db, user)
-        return next(r for r in rows if r.usage == usage)
-    except Exception:
-        db.rollback()
-        raise
+        save_openrouter_key(db, payload.api_key)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"configured": True, "database_stored": True}
 
 
 @router.post("/test")
@@ -87,7 +106,7 @@ async def test_modele(payload: ModeleTest, _: User = Depends(require_permission(
         content = "Réponds OK."
         if payload.usage == "chunking":
             content = 'Réponds uniquement avec ce JSON : {"ok": true}'
-        if payload.usage == "vision":
+        if payload.usage in ("vision", "vision_regression"):
             def chunk(kind, data):
                 return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
             png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress((b"\x00" + b"\xff\x00\x00" * 32) * 32)) + chunk(b"IEND", b"")
@@ -112,3 +131,14 @@ async def test_modele(payload: ModeleTest, _: User = Depends(require_permission(
         raise HTTPException(502, "Connexion au fournisseur IA impossible ou délai dépassé") from exc
     except Exception as exc:
         raise HTTPException(502, "Réponse IA invalide ou configuration indisponible") from exc
+
+
+@router.put("/{usage}", response_model=ModeleResponse)
+def update_modele(usage: Usage, payload: ModeleUpdate, db: Session = Depends(get_db), user: User = Depends(require_permission("settings:env"))):
+    # Compatibilité avec les anciens clients : une modification individuelle.
+    try:
+        rows = _apply_batch({usage: payload}, payload.confirm_embedding, db, user)
+        return next(r for r in rows if r.usage == usage)
+    except Exception:
+        db.rollback()
+        raise

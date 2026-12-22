@@ -6,7 +6,7 @@ from src.backend.db.database import db_dependency
 from src.backend.models.conversation import Conversation
 from src.backend.models.message import Message, RoleEnum
 from src.backend.services.llm_quota_service import quota_status, record_usage, QuotaAccountingError, selected_model_usage
-from src.backend.services.model_config_service import get_models
+from src.backend.services.ai_quota_service import select_ai_config
 from src.backend.schemas.message_schemas import (
     MessageCreate,
     MessageResponse,
@@ -97,8 +97,10 @@ async def send_message(
     _get_conversation_or_404(conversation_id, current_user.id, db)
 
     # Modèle sélectionné au début de la requête pour la génération.
-    state = quota_status(db, current_user)
-    cfg = get_models()[selected_model_usage(state)]
+    user_quota = quota_status(db, current_user)
+    cfg, state = select_ai_config(db, current_user, "chat")
+    state["user_generation"] = user_quota["user_generation"]
+    # L'ancien compteur par utilisateur reste maintenu en parallèle.
 
     # 1 — Sauvegarder le message utilisateur
     user_msg = Message(
@@ -146,7 +148,7 @@ async def send_message(
     # 4 — Appel OpenRouter (async), contraint au contexte récupéré
     try:
         resultat_llm = await call_openrouter(history_payload, context=context, model_cfg=cfg)
-        record_usage(user_id, numero, state["generation"], resultat_llm, "generation")
+        record_usage(user_id, numero, state["user_generation"], resultat_llm, "generation", cycle_state=state)
     except QuotaAccountingError as e:
         _discard_failed_user_message(db, user_snapshot.id)
         raise HTTPException(status_code=503, detail=str(e)) from e

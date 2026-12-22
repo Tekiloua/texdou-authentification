@@ -54,6 +54,7 @@ async def retrieve_context(query: str, n_results: int = FINAL_TOP_K) -> list[dic
         logger.warning("RAG partiel : collection manquante (textes=%s, code=%s)", lexical is not None, code is not None)
     embedding = await _embed_query(query)
     chunks = []
+    failed_collections: list[str] = []
     for collection, name, only_lexical in (
         (lexical, "textes_juridiques", True),
         (code, CODE_COLLECTION_NAME, False),
@@ -62,6 +63,14 @@ async def retrieve_context(query: str, n_results: int = FINAL_TOP_K) -> list[dic
             chunks.extend(_retrieve_collection(collection, embedding, name, lexical_only=only_lexical))
         except Exception:
             logger.exception("Échec de recherche dans %s; poursuite dans l'autre collection", name)
+            failed_collections.append(name)
+    if not chunks and failed_collections:
+        # Une défaillance de ChromaDB ne doit pas être présentée au chatbot
+        # comme une absence de documents dans la base de connaissances.
+        raise HTTPException(
+            status_code=503,
+            detail="Recherche documentaire indisponible pour : " + ", ".join(failed_collections) + ". Vérifiez ChromaDB et le modèle d'embedding.",
+        )
     if not chunks and ((lexical is not None and lexical.count()) or (code is not None and code.count())):
         logger.warning("RAG: aucun candidat disponible dans les deux collections")
     if not chunks:

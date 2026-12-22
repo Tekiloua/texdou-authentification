@@ -8,7 +8,7 @@ from src.backend.schemas.consommation_schemas import (
     ConsommationTotal,
 )
 from src.backend.routes.user_route import get_current_user
-from src.backend.models.user import User
+from src.backend.models.user import User, UserRole
 
 router = APIRouter(prefix="/consommations", tags=["consommations"])
 
@@ -32,6 +32,10 @@ def get_consommations(
 
     if mine:
         query = query.filter(Consommation.numero == current_user.numero)
+    elif current_user.role != UserRole.expert_v2:
+        # Filtrage côté API : aucun historique Expert V2 transmis aux autres rôles.
+        expert_v2_numeros = db.query(User.numero).filter(User.role == UserRole.expert_v2)
+        query = query.filter(~Consommation.numero.in_(expert_v2_numeros))
 
     return query.order_by(Consommation.created_at.desc()).all()
 
@@ -56,6 +60,11 @@ def get_total_consommation(
 
     if mine:
         query = query.filter(Consommation.numero == current_user.numero)
+    elif current_user.role != UserRole.expert_v2:
+        # Même règle que pour la liste, afin de ne pas divulguer les tokens
+        # d'Expert V2 via les totaux agrégés.
+        expert_v2_numeros = db.query(User.numero).filter(User.role == UserRole.expert_v2)
+        query = query.filter(~Consommation.numero.in_(expert_v2_numeros))
 
     result = query.first()
 

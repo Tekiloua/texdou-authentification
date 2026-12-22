@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, BigInteger, String, func
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, BigInteger, String, func, UniqueConstraint
 from src.backend.db.database import Base
 
 
@@ -56,4 +56,44 @@ class LlmUserQuota(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     tokens_used = Column(BigInteger, nullable=False, default=0)
     generation = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class AiQuotaCycle(Base):
+    """Compteur de période atomique, distinct pour chaque famille et périmètre."""
+    __tablename__ = "ai_quota_cycles"
+    scope = Column(String(20), primary_key=True)  # global | expert_v2
+    kind = Column(String(20), primary_key=True)   # chat | vision
+    threshold_tokens = Column(BigInteger, nullable=False, default=100000)
+    tokens_used = Column(BigInteger, nullable=False, default=0)
+    generation = Column(Integer, nullable=False, default=0)
+    reset_period = Column(String(20), nullable=False, default="monthly")
+    period_started_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class AiUserCycle(Base):
+    __tablename__ = "ai_user_cycles"
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    kind = Column(String(20), primary_key=True)
+    tokens_used = Column(BigInteger, nullable=False, default=0)
+    generation = Column(Integer, nullable=False, default=0)
+
+
+class ProviderCredential(Base):
+    __tablename__ = "ai_provider_credentials"
+    provider = Column(String(50), primary_key=True)
+    encrypted_key = Column(String(4096), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class AiUnifiedCycle(Base):
+    """Un seul seuil LLM+VLM par périmètre, avec génération atomique."""
+    __tablename__ = "ai_unified_cycles"
+    scope = Column(String(20), primary_key=True)
+    threshold_tokens = Column(BigInteger, nullable=False, default=100000)
+    tokens_used = Column(BigInteger, nullable=False, default=0)
+    generation = Column(Integer, nullable=False, default=0)
+    reset_period = Column(String(20), nullable=False, default="monthly")
+    period_started_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())

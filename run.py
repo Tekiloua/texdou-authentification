@@ -1,11 +1,16 @@
-"""Point d'entrée TEXDOU : configuration avant tout import FastAPI/RAG."""
+"""Point d'entrée TEXDOU : configuration graphique avant tout import FastAPI/RAG."""
 import multiprocessing
 
 
 def main() -> None:
     multiprocessing.freeze_support()
-    # config.py demande les chemins, déchiffre backend.env et configure l'environnement.
-    from src.backend import config  # noqa: F401
+    from src.backend.config import StartupCancelled, initialize_config
+
+    try:
+        initialize_config()
+    except StartupCancelled:
+        print("Démarrage de TEXDOU annulé par l'utilisateur.")
+        return
 
     import uvicorn
     from src.backend.main import app

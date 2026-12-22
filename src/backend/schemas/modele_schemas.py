@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 import ipaddress
 
 
-Usage = Literal["chat", "embedding", "chunking", "vision", "regression"]
+Usage = Literal["chat", "embedding", "chunking", "vision", "regression", "vision_regression"]
 
 
 class ModeleResponse(BaseModel):
@@ -64,7 +64,7 @@ class ModeleUpdate(BaseModel):
 
 
 class ModeleBatchUpdate(BaseModel):
-    changes: dict[Usage, ModeleUpdate] = Field(min_length=1, max_length=5)
+    changes: dict[Usage, ModeleUpdate] = Field(min_length=1, max_length=6)
     confirm_embedding: bool = False
 
 

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from src.backend.db.database import SessionLocal
 from src.backend.models.modele import LlmQuotaSettings, LlmUserQuota
 from src.backend.models.consommation import Consommation
+from src.backend.services.ai_quota_service import cycle_status, scope_of, add_tokens
 from src.backend.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -32,17 +33,13 @@ def _ensure_quota(db: Session, user_id: int) -> None:
 
 def quota_status(db: Session, user: User) -> dict:
     _ensure_quota(db, user.id)
-    settings = db.get(LlmQuotaSettings, 1)
-    if settings is None:
-        raise RuntimeError("Configuration du quota absente : appliquez alembic upgrade head")
+    global_state = cycle_status(db, scope_of(user))
     row = db.get(LlmUserQuota, user.id)
-    total = int(row.tokens_used)
-    threshold = int(settings.threshold_tokens)
-    return {"user_id": user.id, "tokens_used": total, "threshold_tokens": threshold,
-            "regressed": total >= threshold, "generation": row.generation}
+    return {**global_state, "user_id": user.id, "user_tokens_used": int(row.tokens_used),
+            "user_generation": row.generation}
 
 
-def record_usage(user_id: int, numero: str, generation: int, usage: dict, phase: str) -> None:
+def record_usage(user_id: int, numero: str, generation: int, usage: dict, phase: str, cycle_state: dict | None = None) -> None:
     """Historique même si un reset survient pendant un appel IA; compteur non réactivé après reset.
     Phase fournie pour les logs, la table historique actuelle garde son format.
     """
@@ -57,6 +54,8 @@ def record_usage(user_id: int, numero: str, generation: int, usage: dict, phase:
                 LlmUserQuota.user_id == user_id, LlmUserQuota.generation == generation
             ).values(tokens_used=LlmUserQuota.tokens_used + incoming + outgoing))
             db.commit()
+        if cycle_state is not None:
+            add_tokens(user_id, cycle_state, "chat", incoming + outgoing)
     except SQLAlchemyError as exc:
         logger.exception("llm_accounting_failed phase=%s user_id=%s", phase, user_id)
         raise QuotaAccountingError("Comptabilisation des tokens indisponible") from exc

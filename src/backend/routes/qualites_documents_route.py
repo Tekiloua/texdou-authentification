@@ -261,7 +261,7 @@ def _pil_to_base64_png(pil_page) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
-async def _extract_text_safe(pil_page, filename: str, page_num: int) -> str | None:
+async def _extract_text_safe(pil_page, filename: str, page_num: int) -> tuple[str | None, str | None]:
     """
     Extraction VLM d'une page, best-effort : une erreur ici ne doit pas
     faire échouer tout le flux SSE (la page garde ses métriques de qualité,
@@ -271,13 +271,15 @@ async def _extract_text_safe(pil_page, filename: str, page_num: int) -> str | No
     image_b64 = await asyncio.to_thread(_pil_to_base64_png, pil_page)
     async with _vlm_stream_semaphore:
         try:
-            return await _call_with_retry(_extract_page_text, image_b64, "image/png")
-        except Exception:
+            return await _call_with_retry(_extract_page_text, image_b64, "image/png"), None
+        except Exception as exc:
             logger.exception(
                 "analyze_stream : extraction VLM échouée pour %s page %s",
                 filename, page_num,
             )
-            return None
+            # Ne pas exposer les réponses brutes du fournisseur : elles peuvent
+            # contenir des détails sensibles. Le traceback reste dans les logs.
+            return None, f"Extraction VLM échouée ({type(exc).__name__}). Consulter les logs backend."
 
 
 def _sse(event: dict) -> str:
@@ -412,7 +414,7 @@ async def _analyze_stream(file_path: Path, filename: str):
                 # Métriques (cv2, local) et extraction VLM (réseau) lancées
                 # de front : la seconde est nettement plus lente, inutile
                 # de les sérialiser.
-                metrics, text = await asyncio.gather(
+                metrics, (text, vlm_error) = await asyncio.gather(
                     asyncio.to_thread(_compute),
                     _extract_text_safe(pil_page, filename, page_num),
                 )
@@ -425,6 +427,7 @@ async def _analyze_stream(file_path: Path, filename: str):
                     "page": page_num,
                     "total_pages": total_pages,
                     "text": text,
+                    "vlm_error": vlm_error,
                     **metrics,
                 })
 
@@ -461,7 +464,7 @@ async def _analyze_stream(file_path: Path, filename: str):
                 })
                 return
 
-            text = await _extract_text_safe(pil_page, filename, 1)
+            text, vlm_error = await _extract_text_safe(pil_page, filename, 1)
             if text:
                 extracted_texts.append(text)
 
@@ -472,6 +475,7 @@ async def _analyze_stream(file_path: Path, filename: str):
                 "page": 1,
                 "total_pages": 1,
                 "text": text,
+                "vlm_error": vlm_error,
                 **metrics,
             })
 
